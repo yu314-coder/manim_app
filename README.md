@@ -198,8 +198,6 @@ on-device without an internet connection.
   terminal drops the bar (iOS would pin it to the bottom of the screen), as
   the editor's floating one already did; it returns with the on-screen
   keyboard.
-- [`scripts/terminal-selftest.py`](scripts/terminal-selftest.py) runs every
-  command once inside the app and writes a JSON report.
 - **Magic Keyboard support** — every shortcut you'd want (⌘C / ⌘V / Ctrl-C
   / arrow keys / Tab) is wired through `LineBuffer` to the PTY.
 - **Live render output** is teed to both the visible terminal AND
@@ -575,10 +573,7 @@ scripts/
 ├── install-python-stdlib.sh         · main build phase (stdlib + framework wrapping)
 ├── normalize-fwork-postembed.sh     · post-Embed-Frameworks .fwork normalizer
 ├── patch-cython-lapack.py           · rebinds cython_lapack to a stub dylib (by hand)
-├── python-ios-lib-bundles.xcfilelist · SwiftPM bundles phase 4 waits for
-└── terminal-selftest.py             · runs every terminal command in the app
-_appstore_screens/                   · 6× iPad screenshots, 2752×2064 / 2064×2752
-_appstore_screens_iphone/            · 4× iPhone screenshots, 1284×2778
+└── python-ios-lib-bundles.xcfilelist · SwiftPM bundles phase 4 waits for
 ```
 
 ---
@@ -856,13 +851,12 @@ transport: without `-o` it reads only what it shows, and `wget` and
 | Privacy Policy URL | https://yu314-coder.github.io/privacy.html#manim-studio-ios |
 | Privacy nutrition label | **Data Not Collected** |
 | Categories | Graphics & Design (primary) / Education (secondary) |
-| iPad screenshots | 6 × `2752×2064` / `2064×2752` (in [`_appstore_screens/`](_appstore_screens/)) |
-| iPhone screenshots | 4 × `1284×2778` (in [`_appstore_screens_iphone/`](_appstore_screens_iphone/)) |
+| iPad screenshots | 6 × `2752×2064` / `2064×2752` |
+| iPhone screenshots | 4 × `1284×2778` |
 | App Accessibility | Dark Interface · Differentiate Without Color Alone |
 | Support URL | https://github.com/yu314-coder/python-ios-lib |
 | Marketing URL | https://yu314-coder.github.io/ |
-| On the App Store | **1.6.1** (build 7) |
-| Latest TestFlight | **1.7** (build 2) |
+| On the App Store | **1.7** (build 9) |
 | Build numbers | The project stays at build 1; each upload's build number is set in the archive |
 
 ---

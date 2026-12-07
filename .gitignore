@@ -29,3 +29,15 @@ scripts/last-archive-postaction.log
 # App Store submission artifacts (resized PNGs + render scratch dir).
 /_appstore_uploads/
 /_preview_renders/scenes/media/
+
+# Kept locally, not pushed: App Store screenshots and photos, design
+# mock-ups, release/test tooling and backup copies.
+/IMG_*.jpg
+/_appstore_screens/
+/_appstore_screens_iphone/
+/_resonance_design/
+/scripts/appstore/
+/scripts/terminal-selftest.py
+*.bak
+*.bak.gen
+__pycache__/
