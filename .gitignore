@@ -41,3 +41,10 @@ scripts/last-archive-postaction.log
 *.bak
 *.bak.gen
 __pycache__/
+
+# AI assistant sessions and settings (Claude, Codex): never pushed.
+.claude/
+.codex/
+CLAUDE.md
+AGENTS.md
+*.jsonl
