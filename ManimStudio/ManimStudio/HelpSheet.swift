@@ -38,7 +38,7 @@ struct HelpSheet: View {
     /// The release the What's New notes describe. Bump it together with the
     /// notes: the header's Help button shows a dot until the user has opened
     /// notes for this version, so it reappears only when there is news.
-    static let notesVersion = "1.7"
+    static let notesVersion = "1.8"
 
     @Environment(\.dismiss) private var dismiss
     /// Same key HeaderView reads to decide whether to show the dot.
@@ -483,6 +483,22 @@ enum HelpContent {
 
     /// What's new in `HelpSheet.notesVersion`.
     static let whatsNew: [HelpNewItem] = [
+        HelpNewItem(icon: "textformat", title: "Text as on a desktop",
+                    body: "`Text` and `MarkupText` come out at manim's own size, with bold, italics and markup. Scenes made before 1.8 show their text about a third larger, so a tight layout may need a smaller `font_size`."),
+        HelpNewItem(icon: "character.book.closed", title: "More fonts and languages",
+                    body: "Use the fonts of iOS by name, as in `Text(\"Hi\", font=\"Avenir Next\")`. Arabic, Hebrew, Hindi, Tamil and Thai are written as they should be."),
+        HelpNewItem(icon: "film.stack", title: "Renders you can count on",
+                    body: "MOV export works again, and so do scenes without animations and `plt.show()` charts. Final renders stay in History until you delete them."),
+        HelpNewItem(icon: "bolt", title: "4K on the GPU",
+                    body: "With the GPU button on, frames of 4K and larger are drawn on the GPU."),
+        HelpNewItem(icon: "exclamationmark.bubble", title: "Clearer errors",
+                    body: "An error names the line of your script and marks it in the editor."),
+    ]
+
+    /// The release before, shown under the new notes for anyone who
+    /// skipped it.
+    static let previousVersion = "1.7"
+    static let whatsNewPrevious: [HelpNewItem] = [
         HelpNewItem(icon: "chevron.left.forwardslash.chevron.right", title: "Optimized editor",
              body: "On iPhone, coming back to the Editor is instant and picks up where you left off — undo history, cursor and scroll position — instead of loading the editor again each time."),
         HelpNewItem(icon: "textformat.size", title: "Editor font size",
@@ -493,16 +509,6 @@ enum HelpContent {
              body: "Renders are faster, most of all at 4K and 8K: a pause (wait) is no longer encoded frame by frame, frames are prepared on several cores, large images only cost the area they cover, and with GPU acceleration on, frames of 4K and larger are drawn with Metal."),
         HelpNewItem(icon: "sparkles.rectangle.stack", title: "A new Gallery",
              body: "Six fresh scenes to start from: the Pythagorean rearrangement proof, Fourier epicycles drawing a square wave, a rotating 3D surface, a breadth-first search spreading across a grid, a unit-circle sine trace and an animated title. Each card's preview is a real render of the code it loads."),
-    ]
-
-    /// The release before, shown under the new notes for anyone who
-    /// skipped it.
-    static let previousVersion = "1.6.1"
-    static let whatsNewPrevious: [HelpNewItem] = [
-        HelpNewItem(icon: "laptopcomputer", title: "More code on a half-open iPhone Duo",
-             body: "Held half-open like a laptop, the top screen no longer gives a band to the time and Wi-Fi: the app starts at the top edge, so the editor shows more of your code above the keyboard. Opened flat or folded, the status bar is back."),
-        HelpNewItem(icon: "terminal", title: "Optimized terminal",
-             body: "Output comes in faster and smoother, even thousands of lines at once."),
     ]
 
     static let guide: [HelpTopic] = [
