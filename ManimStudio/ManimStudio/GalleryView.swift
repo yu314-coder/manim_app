@@ -20,15 +20,16 @@
 import SwiftUI
 
 struct GalleryView: View {
-    @Binding var sourceCode: String
-    @Binding var selectedTab: AppTab
-    @Binding var selectedScene: String
+    /// Puts the scene in the editor (SceneFileActions).
+    var onLoad: (GalleryTemplate) -> Void
 
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @AppStorage("manim_gpu_on") private var gpuOn = true
 
+    /// Three across on a full iPad screen, two on a narrow one, one on a
+    /// phone; a card much narrower than this cuts its text short.
     private var columns: [GridItem] {
-        let count = hSizeClass == .compact ? 1 : 3
-        return Array(repeating: GridItem(.flexible(), spacing: 16), count: count)
+        [GridItem(.adaptive(minimum: hSizeClass == .compact ? 280 : 310), spacing: 16)]
     }
 
     var body: some View {
@@ -39,7 +40,7 @@ struct GalleryView: View {
                 LazyVGrid(columns: columns, spacing: 16) {
                     ForEach(Array(GalleryTemplate.all.enumerated()), id: \.element.id) { idx, tpl in
                         SceneCard(index: idx + 1, total: GalleryTemplate.all.count, template: tpl) {
-                            load(tpl)
+                            onLoad(tpl)
                         }
                     }
                 }
@@ -52,30 +53,50 @@ struct GalleryView: View {
 
     // MARK: - Header strip with the live phase-line motif
 
+    /// The wave runs beside the words: across them it looked like a line
+    /// through the text.
     private var phaseLineStrip: some View {
-        ZStack(alignment: .leading) {
-            PhaseLine(amplitude: 7, frequency: 0.018, speed: 0.5,
-                      color: Theme.traceDim, showTicks: false, glow: false)
-                .opacity(0.55)
-                .frame(height: 48)
+        // The tags give way where there is no room for them (a phone, a
+        // narrow iPad window), then the longer title.
+        ViewThatFits(in: .horizontal) {
             HStack(spacing: 14) {
-                Text("RESONANCE · MATHEMATICAL ANIMATION STUDIO")
-                    .font(.resMono(10, weight: .medium))
-                    .tracking(2.6)
-                    .foregroundStyle(Theme.phosphor)
-                Spacer()
-                ResTag(text: "GPU READY", color: Theme.green)
-                ResTag(text: "PYTHON 3.14", color: Theme.amber)
-                ResTag(text: "MANIM", color: Theme.trace)
+                stripTitle("RESONANCE · MATHEMATICAL ANIMATION STUDIO")
+                stripWave
+                ResTag(text: gpuOn ? "GPU ON" : "GPU OFF", color: gpuOn ? Theme.green : Theme.dim)
+                ResTag(text: "PYTHON \(BundledPackages.pythonVersion)", color: Theme.amber)
+                ResTag(text: "MANIM \(BundledPackages.manimVersion)", color: Theme.trace)
             }
-            .padding(.horizontal, hSizeClass == .compact ? 16 : 24)
+            HStack(spacing: 14) {
+                stripTitle("RESONANCE · MATHEMATICAL ANIMATION STUDIO")
+                stripWave
+            }
+            HStack(spacing: 14) {
+                stripTitle("RESONANCE")
+                stripWave
+            }
         }
+        .padding(.horizontal, hSizeClass == .compact ? 16 : 24)
         .frame(height: 48)
         .background(
             LinearGradient(colors: [Theme.surface.opacity(0.4), Theme.deep.opacity(0.4)],
                            startPoint: .top, endPoint: .bottom)
         )
         .overlay(Rectangle().fill(Theme.hairline).frame(height: 1), alignment: .bottom)
+    }
+
+    private var stripWave: some View {
+        PhaseLine(amplitude: 7, frequency: 0.018, speed: 0.5,
+                  color: Theme.traceDim, showTicks: false, glow: false)
+            .opacity(0.7)
+            .frame(minWidth: 80, idealWidth: 80, maxWidth: .infinity)
+    }
+
+    private func stripTitle(_ text: String) -> some View {
+        Text(text)
+            .font(.resMono(10, weight: .medium))
+            .tracking(2.6)
+            .foregroundStyle(Theme.phosphor)
+            .fixedSize()
     }
 
     // MARK: - Hero band — title, subtitle, scene count
@@ -86,7 +107,7 @@ struct GalleryView: View {
                 Image(systemName: "circle.dotted.circle")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Theme.trace)
-                Text("GALLERY · 06 SCENES")
+                Text("GALLERY · \(String(format: "%02d", GalleryTemplate.all.count)) SCENES")
                     .font(.resMono(11, weight: .medium))
                     .tracking(2.8)
                     .foregroundStyle(Theme.trace)
@@ -127,15 +148,6 @@ struct GalleryView: View {
         .padding(.horizontal, hSizeClass == .compact ? 16 : 32)
         .padding(.top, hSizeClass == .compact ? 24 : 32)
         .padding(.bottom, 22)
-    }
-
-    private func load(_ tpl: GalleryTemplate) {
-        EditedFile.shared.release()
-        sourceCode = tpl.code
-        selectedScene = tpl.sceneName
-        withAnimation(.easeInOut(duration: 0.22)) {
-            selectedTab = .workspace
-        }
     }
 }
 
@@ -183,37 +195,35 @@ private struct SceneCard: View {
     }
 
     private var previewArea: some View {
-        ZStack {
-            // Pure black — matches the canvas of an actual Manim render
-            // so each card reads as a window onto a real animation
-            // frame rather than as decorative UI.
-            Color.black
-            ManimPreviewPlayer(id: template.id)
-            // Index
-            VStack {
-                HStack {
-                    Text(String(format: "%02d / %02d", index, total))
-                        .font(.resMono(10))
-                        .tracking(2)
-                        .foregroundStyle(Theme.dim)
-                    Spacer()
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(Theme.green)
-                            .frame(width: 5, height: 5)
-                            .shadow(color: Theme.green.opacity(0.9), radius: 3)
-                        Text("READY")
-                            .font(.resMono(9))
-                            .tracking(1.6)
-                            .foregroundStyle(Theme.ion)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
+        VStack(spacing: 0) {
+            // Above the picture, not on it: a scene may have something in
+            // every corner.
+            HStack {
+                Text(String(format: "%02d / %02d", index, total))
+                    .font(.resMono(10))
+                    .tracking(2)
+                    .foregroundStyle(Theme.dim)
                 Spacer()
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Theme.green)
+                        .frame(width: 5, height: 5)
+                        .shadow(color: Theme.green.opacity(0.9), radius: 3)
+                    Text("READY")
+                        .font(.resMono(9))
+                        .tracking(1.6)
+                        .foregroundStyle(Theme.ion)
+                }
             }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .frame(height: 26, alignment: .top)
+            ManimPreviewPlayer(id: template.id)
         }
-        .frame(height: 188)
+        .frame(height: 204)
+        // Pure black — matches the canvas of an actual Manim render so each
+        // card reads as a window onto a real animation frame rather than as
+        // decorative UI.
         .background(Color.black)
         .overlay(Rectangle().fill(Theme.hairline).frame(height: 1), alignment: .bottom)
     }
@@ -226,8 +236,9 @@ private struct SceneCard: View {
             Text(template.subtitle)
                 .font(.resUI(12))
                 .foregroundStyle(Theme.ion)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+                // Two lines' room, also for one, so that the cards beside
+                // each other are equally high.
+                .lineLimit(2, reservesSpace: true)
             HStack {
                 Text(template.formula)
                     .font(.resMono(10.5))
@@ -270,9 +281,9 @@ struct GalleryTemplate: Identifiable {
 
             class HelloManim(Scene):
                 def construct(self):
-                    title = Text("Hello, ManimStudio", font_size=64)
+                    title = Text("Hello, ManimStudio", font_size=48)
                     title.set_color_by_gradient(BLUE_C, PURPLE_B, PINK)
-                    tagline = Text("math, animated", font_size=34, color=GREY_B)
+                    tagline = Text("math, animated", font_size=26, color=GREY_B)
                     tagline.next_to(title, DOWN, buff=0.35)
                     colors = color_gradient([BLUE_C, PURPLE_B, PINK, BLUE_C], 48)
                     ring = VGroup(*[

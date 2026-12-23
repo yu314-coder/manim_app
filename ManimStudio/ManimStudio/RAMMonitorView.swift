@@ -1,6 +1,6 @@
 // RAMMonitorView.swift — live memory HUD (iPad only).
 //
-// A small floating panel in the bottom-right that samples the app's
+// A small panel at the bottom of the Controls sidebar that samples the app's
 // physical-memory footprint once a second and plots a rolling graph of
 // used RAM against the device's total RAM. Intended as a debugging aid
 // for the jetsam / out-of-memory crashes that only reproduce on device
@@ -20,6 +20,9 @@ import Darwin
 
 /// Polls memory every second and keeps a rolling window of samples.
 final class RAMSampler: ObservableObject {
+    /// One for the app, so that a graph goes on where the last one was.
+    static let shared = RAMSampler()
+
     /// Most recent app footprint, in bytes.
     @Published private(set) var usedBytes: UInt64 = 0
     /// Rolling history of footprints (bytes), oldest → newest.
@@ -33,7 +36,7 @@ final class RAMSampler: ObservableObject {
     private var timer: Timer?
     private let windowSize = 90          // 90 s of history at 1 Hz
 
-    init() {
+    private init() {
         sample()                          // immediate first point
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.sample()
@@ -74,24 +77,19 @@ final class RAMSampler: ObservableObject {
 // MARK: - HUD
 
 struct RAMMonitorView: View {
-    @StateObject private var sampler = RAMSampler()
-    @Environment(\.horizontalSizeClass) private var hSizeClass
-    /// Hidden while the on-screen keyboard is up: it would ride up with
-    /// the keyboard and cover the Controls sidebar.
+    @ObservedObject private var sampler = RAMSampler.shared
+    /// Hidden while the on-screen keyboard is up: the controls need what
+    /// is left of the sidebar.
     @State private var keyboardUp = false
 
     private static let mb = 1024.0 * 1024.0
     private static let gb = 1024.0 * 1024.0 * 1024.0
 
     var body: some View {
-        // iPad / regular width only.
-        Group {
-            if hSizeClass == .regular && !keyboardUp {
-                panel
-                    .frame(width: 196)
-                    .padding(.trailing, 12)
-                    .padding(.bottom, 12)
-            }
+        // Not a Group: an empty one listens to nothing, and the card stayed
+        // away once a keyboard had been up.
+        VStack(spacing: 0) {
+            if !keyboardUp { panel }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             // A hardware keyboard's shortcut bar is short; only a real
@@ -218,14 +216,16 @@ struct RAMMonitorView: View {
     }
 }
 
-// MARK: - Compact inline RAM graph (iPhone header)
+// MARK: - Compact inline RAM graph
 
-/// A small live RAM sparkline + MB readout sized to sit INLINE in the
-/// compact (iPhone) header, between the scene picker and the Run button.
-/// iPhone has no room for the floating iPad HUD, so this is the phone's
-/// equivalent. Reuses `RAMSampler` and the same amber→red jetsam tint.
+/// A small live RAM sparkline + MB readout for a title bar: the iPhone's
+/// header, between the scene picker and the Run button, and the iPad's
+/// Render Log while the sidebar with the panel above is closed. Reuses
+/// `RAMSampler` and the same amber→red jetsam tint.
 struct CompactRAMGraph: View {
-    @StateObject private var sampler = RAMSampler()
+    /// With the graph, and not the number alone.
+    var graph = true
+    @ObservedObject private var sampler = RAMSampler.shared
     private static let mb = 1024.0 * 1024.0
 
     private var usedMB: Double { Double(sampler.usedBytes) / Self.mb }
@@ -248,11 +248,13 @@ struct CompactRAMGraph: View {
             Image(systemName: "memorychip")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(tint)
-            Text("RAM")
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                .tracking(0.5)
-                .foregroundStyle(Theme.textDim)
-            sparkline.frame(width: 30, height: 16)
+            if graph {
+                Text("RAM")
+                    .font(.system(size: 8, weight: .bold, design: .monospaced))
+                    .tracking(0.5)
+                    .foregroundStyle(Theme.textDim)
+                sparkline.frame(width: 30, height: 16)
+            }
             HStack(spacing: 1) {
                 Text(String(format: "%.0f", usedMB))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -262,6 +264,7 @@ struct CompactRAMGraph: View {
                     .font(.system(size: 7.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Theme.textDim)
             }
+            .frame(minHeight: 16)
         }
         .padding(.horizontal, 7).padding(.vertical, 4)
         .background(

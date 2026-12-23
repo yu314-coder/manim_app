@@ -71,6 +71,8 @@ struct ManimStudioApp: App {
             NSLog("[ssl] certifi cacert.pem not found at %@ — HTTPS will fail", cacert)
         }
 
+        AppState.share()
+
         DispatchQueue.main.async {
             // The LaTeX engine (busytex) loads on demand — see
             // BusytexEngine.warmUp — not here.
@@ -79,7 +81,7 @@ struct ManimStudioApp: App {
                 NotificationCenter.default.post(name: .terminalPreviewRequest, object: nil,
                                                 userInfo: ["target": target])
             }
-            // cmd new / cmd edit / pkg new / pkg edit in the terminal.
+            // cmd new / cmd edit in the terminal.
             LaTeXEngine.shared.onOpenInEditorRequest = { path in
                 DispatchQueue.main.async { EditedFile.shared.open(path: path) }
             }
@@ -102,9 +104,11 @@ struct ManimStudioApp: App {
         // in the manager's init). Drives Presentation mode's TV routing.
         _ = ExternalDisplayManager.shared
 
-        // The terminal's cpu-z, gpu-z and spec find their native code by
-        // name; this call keeps it in the Release binary (GPUBench.swift).
+        // The terminal's cpu-z, gpu-z and spec, and manim's Text, find their
+        // native code by name; these calls keep it in the Release binary
+        // (GPUBench.swift, SystemText.swift).
         _ = _cbGPUBenchKeepAlive()
+        _ = _msSystemTextKeepAlive()
     }
 
     var body: some Scene {
@@ -133,8 +137,19 @@ private struct NarrowWindowLayout: ViewModifier {
             content
                 .environment(\.horizontalSizeClass,
                              geo.size.width > 0 && geo.size.width < 700 ? .compact : systemSizeClass)
-
+                .filling(geo)
         }
+    }
+}
+
+extension View {
+    /// As large as the GeometryReader it is in. A reader doesn't see to that
+    /// by itself: what it proposes to its content can stay at the first size
+    /// the window had (seen with iOS 27.1), and after the window changed, at
+    /// launch or when an iPad is turned, the content ran past its edge or
+    /// stopped short of it. The size read from the reader does follow.
+    func filling(_ geo: GeometryProxy) -> some View {
+        frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
     }
 }
 

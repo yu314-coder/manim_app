@@ -13,7 +13,12 @@ struct WorkspaceView: View {
     @AppStorage("manim_ws_sidebar_open") private var sidebarOpen = true
     @AppStorage("manim_ws_hsplit") private var hSplit: Double = 0.5   // editor↔preview
     @AppStorage("manim_ws_vsplit") private var vSplit: Double = 0.7   // top↔terminal
+    /// The Controls sidebar where it floats over the preview (see
+    /// regularBody): put away to begin with, not kept between launches.
+    @State private var floatingSidebarOpen = false
     @State private var compactPane: CompactPane = .editor   // open on the code editor
+    /// What went wrong in the last render, until the next one.
+    @State private var renderError: RenderError?
     @State private var compactSheet: CompactSheet? = nil
     /// Top edge (global y) of the code editor's key bar while it floats
     /// over the on-screen keyboard, 0 when hidden; and where the workspace
@@ -76,6 +81,45 @@ struct WorkspaceView: View {
         .onReceive(NotificationCenter.default.publisher(for: .editorKeyBarHeight)) { note in
             keyBarTop = note.userInfo?["top"] as? CGFloat ?? 0
         }
+        // Here and not in the editor's pane, which the phone layout takes
+        // down while it shows another one.
+        .onReceive(NotificationCenter.default.publisher(for: .editorInsertCode)) { note in
+            guard let code = note.userInfo?["code"] as? String else { return }
+            // To where it can be seen: Assets, Help and Sketch are open over
+            // or beside other tabs.
+            NotificationCenter.default.post(name: .menuViewTab, object: nil,
+                                            userInfo: ["tab": AppTab.workspace.rawValue])
+            compactPane = .editor
+            MonacoEditorView.shared().insertCode(code)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .editorSetMarkers)) { note in
+            if let markers = note.userInfo?["markers"] as? [MonacoEditorView.EditorMarker] {
+                MonacoEditorView.shared().setMarkers(markers)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .editorClearMarkers)) { _ in
+            clearError()
+        }
+        // The error was in the code that was there before.
+        .onReceive(NotificationCenter.default.publisher(for: .editorShowsFile)) { _ in
+            clearError()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .renderEnded)) { note in
+            renderError = note.userInfo?["error"] as? RenderError
+            // On a phone, to what there is to see: the result, or the error in
+            // the editor. Not while someone is typing.
+            if renderError != nil {
+                if compactPane == .preview { compactPane = .editor }
+            } else if note.userInfo?["hasOutput"] as? Bool == true, keyBarTop == 0,
+                      PTYBridge.shared.terminalView?.isFirstResponder != true {
+                compactPane = .preview
+            }
+        }
+    }
+
+    private func clearError() {
+        MonacoEditorView.shared().setMarkers([])
+        renderError = nil
     }
 
     // MARK: regular (iPad)
@@ -91,52 +135,51 @@ struct WorkspaceView: View {
             // window) the Controls sidebar floats over the preview instead
             // of squeezing the editor and the preview into what's left.
             let floatSidebar = geo.size.width < 1000
-            let sidebarWidth: CGFloat = sidebarOpen && !floatSidebar ? 280 : 0
+            let sidebar = floatSidebar ? $floatingSidebarOpen : $sidebarOpen
+            let sidebarOpen = sidebar.wrappedValue
+            let panesWidth = geo.size.width - (sidebarOpen && !floatSidebar ? 280 : 0)
+            let narrowest = min(220, panesWidth / 3)
+            let editorWidth = min(max(panesWidth * CGFloat(hSplit), narrowest), panesWidth - narrowest)
             let topHeight = keyBarHeight > 0
                 ? max(120, avail - 4 - 96)
                 : max(180, geo.size.height * CGFloat(vSplit))
             HStack(alignment: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     HStack(spacing: 0) {
-                        EditorPane(source: $sourceCode)
-                            .frame(width: max(220, geo.size.width * CGFloat(hSplit) - sidebarWidth * 0.5))
-                        Divider().background(Theme.borderSubtle)
+                        EditorPane(source: $sourceCode, renderError: $renderError)
+                            .frame(width: editorWidth)
+                        SplitHandle(moves: .horizontal, split: $hSplit, usual: 0.5,
+                                    range: 0.2...0.8, length: panesWidth)
+                            .zIndex(1)
                         PreviewPane(videoURL: $renderedVideoURL)
                     }
                     .frame(height: topHeight)
 
-                    Rectangle()
-                        .fill(Theme.borderSubtle)
-                        .frame(height: 4)
-                        .overlay(Rectangle().fill(Theme.accentPrimary.opacity(0.3)).frame(width: 32, height: 2))
-                        .gesture(
-                            DragGesture()
-                                .onChanged { v in
-                                    let new = vSplit + Double(v.translation.height / geo.size.height)
-                                    vSplit = min(max(new, 0.25), 0.85)
-                                }
-                        )
+                    SplitHandle(moves: .vertical, split: $vSplit, usual: 0.7,
+                                range: 0.25...0.85, length: geo.size.height)
+                        .zIndex(1)
 
-                    TerminalPane()
+                    TerminalPane(showsMemory: !sidebarOpen)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, keyBarHeight)
 
                 if sidebarOpen && !floatSidebar {
-                    ControlsSidebar(isOpen: $sidebarOpen)
+                    ControlsSidebar(isOpen: sidebar)
                         .frame(width: 280)
                         .transition(.move(edge: .trailing))
                 }
             }
+            .filling(geo)
             .overlay(alignment: .trailing) {
                 if sidebarOpen && floatSidebar {
-                    ControlsSidebar(isOpen: $sidebarOpen)
+                    ControlsSidebar(isOpen: sidebar)
                         .frame(width: 280)
                         .shadow(color: .black.opacity(0.45), radius: 16, x: -4)
                         .transition(.move(edge: .trailing))
                 } else if !sidebarOpen {
                     Button {
-                        withAnimation { sidebarOpen = true }
+                        withAnimation { sidebar.wrappedValue = true }
                     } label: {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 14, weight: .bold))
@@ -146,13 +189,15 @@ struct WorkspaceView: View {
                             .shadow(color: Theme.glowPrimary, radius: 8)
                     }
                     .buttonStyle(.plain)
+                    .help("Render controls")
+                    .accessibilityLabel("Render controls")
                     .padding(.trailing, 12)
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .menuViewToggleSidebar))
+                { _ in withAnimation { sidebar.wrappedValue.toggle() } }
         }
         .background(Theme.bgPrimary)
-        .onReceive(NotificationCenter.default.publisher(for: .menuViewToggleSidebar))
-            { _ in withAnimation { sidebarOpen.toggle() } }
     }
 
     // MARK: compact (iPhone)
@@ -197,6 +242,7 @@ struct WorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Render controls")
+                .accessibilityLabel("Render controls")
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(Theme.bgSecondary)
@@ -205,7 +251,8 @@ struct WorkspaceView: View {
             // Selected pane fills the rest of the screen.
             ZStack {
                 switch compactPane {
-                case .editor:   EditorPane(source: $sourceCode)
+                case .editor:
+                    EditorPane(source: $sourceCode, renderError: $renderError) { compactPane = .terminal }
                 case .preview:  PreviewPane(videoURL: $renderedVideoURL)
                 case .terminal: TerminalPane()
                 }
@@ -214,7 +261,8 @@ struct WorkspaceView: View {
             .padding(.bottom, keyBarHeight)
         }
         .background(Theme.bgPrimary)
-        // The terminal opened a file in the editor (cmd edit, pkg edit).
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { PTYBridge.shared.expectWidth($0) }
+        // The terminal opened a file in the editor (cmd edit).
         .onReceive(NotificationCenter.default.publisher(for: .editorShowsFile)) { _ in
             compactPane = .editor
         }
@@ -230,5 +278,59 @@ struct WorkspaceView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .menuViewToggleSidebar))
             { _ in compactSheet = (compactSheet == nil) ? .controls : nil }
+    }
+}
+
+/// An error a render ended in, for the bar over the code.
+struct RenderError {
+    let message: String
+    /// Where in the script it is, if it is in the script.
+    let line: Int?
+}
+
+/// The bar between two panes. Dragging it gives one of them more room, two
+/// taps bring back the usual split.
+private struct SplitHandle: View {
+    /// The way it moves.
+    let moves: Axis
+    @Binding var split: Double
+    let usual: Double
+    let range: ClosedRange<Double>
+    /// Of both panes together.
+    let length: CGFloat
+    @State private var dragStart: Double?
+
+    private var sideways: Bool { moves == .horizontal }
+
+    var body: some View {
+        Rectangle()
+            .fill(Theme.borderSubtle)
+            .overlay(Capsule().fill(Theme.accentPrimary.opacity(dragStart == nil ? 0.3 : 0.9))
+                .frame(width: sideways ? 2 : 32, height: sideways ? 32 : 2))
+            .frame(width: sideways ? 4 : nil, height: sideways ? nil : 4)
+            // Easier to get hold of than it looks. On the side away from the
+            // editor, whose scroll bar is right next to it.
+            .padding(sideways ? .trailing : .bottom, 10)
+            .contentShape(Rectangle())
+            .gesture(
+                // Not in its own coordinates, which move along with it.
+                DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { drag in
+                        let start = dragStart ?? split
+                        dragStart = start
+                        let moved = sideways ? drag.translation.width : drag.translation.height
+                        split = min(max(start + Double(moved / max(length, 1)), range.lowerBound), range.upperBound)
+                    }
+                    .onEnded { _ in dragStart = nil }
+            )
+            .onTapGesture(count: 2) { withAnimation { split = usual } }
+            .hoverEffect(.highlight)
+            .padding(sideways ? .trailing : .bottom, -10)
+            .accessibilityElement()
+            .accessibilityLabel(sideways ? "Editor and preview" : "Workspace and terminal")
+            .accessibilityValue("\(Int(split * 100)) percent")
+            .accessibilityAdjustableAction { direction in
+                split = min(max(split + (direction == .increment ? 0.05 : -0.05), range.lowerBound), range.upperBound)
+            }
     }
 }

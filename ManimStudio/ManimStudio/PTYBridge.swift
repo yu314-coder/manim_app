@@ -73,10 +73,9 @@ final class PTYBridge: NSObject, TerminalViewDelegate {
 
     /// Our background read source — pulls bytes off the master FD.
     private var readSource: DispatchSourceRead?
-    /// Tail of an incoming PTY chunk that didn't end on a newline.
-    /// Held over to the next read so the [manim-debug] line filter
-    /// can match across chunk boundaries.
-    private var debugFilterCarry: [UInt8] = []
+    /// Keeps the renderer's debug lines out of the terminal. Only the read
+    /// source's queue uses it.
+    private var outputFilter = OutputFilter()
 
     /// Bytes that arrived from Python's stdout BEFORE terminalView was
     /// set. Without this buffer, the REPL's boot banner ("CodeBench shell
@@ -224,14 +223,9 @@ final class PTYBridge: NSObject, TerminalViewDelegate {
         isReady = true
         NSLog("[PTY] ready (pipes): stdin_w=\(stdinPipe[1]) stdout_r=\(stdoutPipe[0])")
 
-        // Status line shown the moment the terminal pane appears, so
-        // the user isn't staring at an empty black box. The real
-        // shell banner + prompt land on fresh lines below as soon as
-        // offlinai_shell.repl() finishes booting — no overlap because
-        // this line ends in \r\n. Boot is kicked off from
-        // ManimStudioApp.init so by the time the user lands in
-        // Workspace, the prompt is usually already there.
-        let banner = "\u{1b}[38;5;244m[terminal ready — booting Python REPL...]\u{1b}[0m\r\n"
+        // So that the terminal isn't an empty black box while the shell
+        // starts. Its greeting is longer and is written over this.
+        let banner = "\u{1b}[38;5;244mStarting Python…\u{1b}[0m\r"
         banner.withCString { cs in
             _ = Darwin.write(stdoutPipeWriteFD, cs, strlen(cs))
         }
@@ -320,7 +314,7 @@ final class PTYBridge: NSObject, TerminalViewDelegate {
         pendingLock.lock()
         pendingBytes.removeAll(keepingCapacity: false)
         pendingLock.unlock()
-        debugFilterCarry.removeAll(keepingCapacity: false)
+        outputFilter = OutputFilter()
     }
 
     /// In-app "Reset PTY" recovery. Cancels and re-creates the read
@@ -398,14 +392,10 @@ final class PTYBridge: NSObject, TerminalViewDelegate {
             // retains the raw stream for crash diagnosis.
             CrashLogger.shared.appendRaw(Data(rawUnfiltered))
 
-            // Strip [manim-debug] lines before SwiftTerm sees them.
-            // The wrapper script peppers these prints throughout the
-            // render pipeline (codec init, encoded-batch counters,
-            // stream-close events) — useful in the log for failure
-            // diagnosis, but pure noise on the terminal pane during
-            // normal use. The filter buffers across reads because a
-            // chunk boundary can land mid-line.
-            let raw = self.stripDebugLines(rawUnfiltered)
+            // The renderer says a lot about its work (codec, batches of
+            // frames, every file opened and closed): useful in the log when
+            // something failed, noise in the terminal.
+            let raw = self.outputFilter.pass(rawUnfiltered)
             guard !raw.isEmpty else { return }
 
             // One pass on the way out:
@@ -486,6 +476,31 @@ final class PTYBridge: NSObject, TerminalViewDelegate {
         return nil
     }
 
+    // MARK: status line
+
+    /// Where the cursor was when the status line was drawn below it.
+    private var statusColumn: Int?
+
+    /// Shows `text` dimmed on a line of its own below the output, or takes
+    /// it away again (nil). It isn't output: whatever arrives next goes where
+    /// it would have gone without it, and Copy and the log don't have it.
+    /// Main thread.
+    func showStatus(_ text: String?) {
+        if let column = statusColumn {
+            statusColumn = nil
+            // Clear it, then back to the line above and to the column there.
+            terminalView?.feed(text: "\r\u{1b}[2K" + (column == 0 ? "" : "\u{1b}[1A\u{1b}[\(column + 1)G"))
+        }
+        // A full-screen program (ncdu, vim) has the whole screen.
+        guard let text, let terminalView, !LineBuffer.shared.isRawMode else { return }
+        let terminal = terminalView.getTerminal()
+        let column = terminal.getCursorLocation().x
+        statusColumn = column
+        // One line at most, or clearing it would leave the rest behind.
+        terminalView.feed(text: (column == 0 ? "" : "\r\n")
+                          + "\u{1b}[2K\u{1b}[2m\(text.prefix(max(terminal.cols - 3, 10)))\u{1b}[0m")
+    }
+
     /// Main thread: shows everything the read loop has queued, in order.
     private func deliverFeedItems() {
         feedBufferLock.lock()
@@ -496,6 +511,7 @@ final class PTYBridge: NSObject, TerminalViewDelegate {
         for item in items {
             switch item {
             case .bytes(let bytes):
+                showStatus(nil)
                 if let tv = terminalView {
                     // Bytes held while no view was attached go first
                     // (their own flush is async and could land after
@@ -520,78 +536,11 @@ final class PTYBridge: NSObject, TerminalViewDelegate {
         }
     }
 
-    /// Drop any line that begins with the literal "[manim-debug]" from
-    /// the byte stream before SwiftTerm sees it. Lines that don't match
-    /// pass through untouched — including tqdm progress bars (which
-    /// only use \r, no \n, so they're emitted as a single growing
-    /// buffer the user sees animate normally).
-    ///
-    /// Buffering: input is split on \n. The final fragment (which may
-    /// not end on \n yet) is held in `debugFilterCarry` and prepended
-    /// to the next chunk so a `[manim-debug]` line spanning a chunk
-    /// boundary is still caught. tqdm-style updates that use only \r
-    /// stay in the carry until a real \n flushes them — fine for our
-    /// purpose because tqdm rewrites the same line via \r within one
-    /// "Animation N: …" prefix that always finishes with \n eventually.
-    fileprivate func stripDebugLines(_ input: [UInt8]) -> [UInt8] {
-        let prefix: [UInt8] = Array("[manim-debug]".utf8)
-        var work = debugFilterCarry + input
-        debugFilterCarry.removeAll(keepingCapacity: true)
-        var out: [UInt8] = []
-        out.reserveCapacity(work.count)
-        var lineStart = 0
-        var i = 0
-        while i < work.count {
-            if work[i] == 0x0A {  // '\n'
-                let length = i - lineStart + 1
-                if length >= prefix.count + 1 {
-                    var matches = true
-                    for k in 0..<prefix.count {
-                        if work[lineStart + k] != prefix[k] { matches = false; break }
-                    }
-                    if matches { lineStart = i + 1; i += 1; continue }
-                }
-                // Keep this line.
-                out.append(contentsOf: work[lineStart...i])
-                lineStart = i + 1
-            }
-            i += 1
-        }
-        // Unterminated remainder. Critical: only carry it forward if
-        // it COULD still be the start of a "[manim-debug]" line. If
-        // the bytes already disqualify it from matching the prefix,
-        // flush them out immediately. The shell prompt is a notable
-        // case: "mobile@iPad ~/Workspace % " never ends in \n, and
-        // unconditionally carrying held the prompt hostage forever.
-        if lineStart < work.count {
-            let tail = Array(work[lineStart..<work.count])
-            if isPrefixOfDebugMarker(tail, marker: prefix), tail.count <= 4096 {
-                debugFilterCarry = tail
-            } else {
-                out.append(contentsOf: tail)
-            }
-        }
-        return out
-    }
-
-    /// True iff `tail` is a (proper or full) byte-prefix of `marker`.
-    /// `tail = "[manim-d"` → true (could grow into "[manim-debug]").
-    /// `tail = "mobile@i"` → false (definitely not — flush now).
-    /// Empty tail → true (any future bytes could begin the marker).
-    private func isPrefixOfDebugMarker(_ tail: [UInt8],
-                                       marker: [UInt8]) -> Bool {
-        if tail.count > marker.count { return false }
-        for i in 0..<tail.count {
-            if tail[i] != marker[i] { return false }
-        }
-        return true
-    }
-
     // MARK: - Env vars for pretty output
 
     /// Called before Py_Initialize so pip, rich, tqdm, click see the
     /// right tty-flavored environment and produce interactive output.
-    static func exportTTYEnv(cols: Int = 80, rows: Int = 24) {
+    static func exportTTYEnv() {
         setenv("TERM",              "xterm-256color", 1)
         setenv("COLORTERM",         "truecolor",       1)
         setenv("FORCE_COLOR",       "1",               1)
@@ -599,28 +548,45 @@ final class PTYBridge: NSObject, TerminalViewDelegate {
         setenv("CLICOLOR_FORCE",    "1",               1)
         setenv("PYTHONUNBUFFERED",  "1",               1)
         setenv("PYTHONIOENCODING",  "utf-8",           1)
-        setenv("COLUMNS",           String(cols),      1)
-        setenv("LINES",             String(rows),      1)
+        // Unless the terminal is on screen already (updateWindowSize).
+        setenv("COLUMNS",           "80",              0)
+        setenv("LINES",             "24",              0)
         // Hint to pip and friends to not buffer
         setenv("PIP_NO_COLOR",      "0",               1)   // let rich color
         setenv("PAGER",             "cat",             1)   // `pip help` shouldn't page
     }
 
-    // MARK: - Resize forwarding
+    // MARK: - Size
 
-    /// Forward the current TerminalView's columns/rows to the PTY so
-    /// curses-like libraries reflow. Call from the TerminalViewDelegate
-    /// `sizeChanged` hook.
+    private var columns = 80
+
+    /// Tells Python the terminal's size in characters. rich and tqdm fit
+    /// their lines to it; a progress bar that's too long can't be redrawn in
+    /// place and leaves a piece behind each time.
     func updateWindowSize(cols: UInt16, rows: UInt16) {
-        guard masterFD >= 0 else { return }
-        var ws = winsize()
-        ws.ws_col = cols
-        ws.ws_row = rows
-        ws.ws_xpixel = 0
-        ws.ws_ypixel = 0
-        _ = ioctl(masterFD, UInt(TIOCSWINSZ), &ws)
+        columns = Int(cols)
         setenv("COLUMNS", String(cols), 1)
         setenv("LINES",   String(rows), 1)
+        PythonRuntime.shared.terminalResized()
+    }
+
+    /// The same before the terminal is on screen: a phone shows one pane at a
+    /// time, and a render's log is written for a width it will have later.
+    func expectWidth(_ width: CGFloat) {
+        guard width > 0, terminalView?.window == nil else { return }
+        let character = ("W" as NSString).size(withAttributes: [.font: TerminalPaneViewController.preferredFont])
+        updateWindowSize(cols: UInt16(max(10, width / character.width)), rows: 24)
+    }
+
+    /// Draws the shell's prompt again, with what was being typed at it. For
+    /// after a render, whose log runs on below the last one.
+    func showPrompt(_ prompt: String) {
+        guard !prompt.isEmpty, !LineBuffer.shared.isRawMode else { return }
+        // To a line of its own: a row of blanks goes over into the next row,
+        // unless this one is empty.
+        let blanks = String(repeating: " ", count: columns)
+        let line = Array((blanks + "\r\u{1B}[K" + prompt).utf8) + LineBuffer.shared.typedSoFar()
+        line.withUnsafeBufferPointer { _ = Darwin.write(stdoutPipeWriteFD, $0.baseAddress, $0.count) }
     }
 
     // MARK: - Writing to Python's stdin
@@ -880,6 +846,12 @@ final class LineBuffer {
     }
 
     var isRawMode: Bool { _isRawMode }
+
+    /// The line being typed, to be drawn again. The cursor goes to its end.
+    func typedSoFar() -> [UInt8] {
+        cursor = buf.count
+        return buf
+    }
 
     /// AI mode — set when the user enters the `ai` REPL. Changes Tab
     /// behaviour (slash commands instead of shell builtins) and
@@ -1163,6 +1135,7 @@ final class LineBuffer {
 
     private func echo(_ bytes: [UInt8], _ terminalView: TerminalView) {
         if bytes.isEmpty { return }
+        PTYBridge.shared.showStatus(nil)
         terminalView.feed(byteArray: ArraySlice(bytes))
     }
 

@@ -51,6 +51,9 @@
             -webkit-user-select: text;
             user-select: text;
         }
+        /* A line the last render failed on. */
+        .error-line { background: rgba(239, 68, 68, 0.13); }
+        .error-margin { background: rgba(239, 68, 68, 0.13); box-shadow: inset 3px 0 0 #ef4444; }
         /* Monaco's inner text container — keep selection cursor visible
            on Mac Catalyst. Without this, hovering over the code area
            shows the default arrow cursor instead of the I-beam. */
@@ -470,6 +473,32 @@
                 postToSwift({ kind: 'focus', focused: false });
             });
 
+            // The errors of the last run: a tinted line and a wavy underline
+            // each. They stay with their line while others are edited, and go
+            // when the line itself is.
+            let marks = [];
+            const markedLines = editor.createDecorationsCollection();
+            function showMarks() {
+                markedLines.set(marks.map(m => ({
+                    range: new monaco.Range(m.line, 1, m.line, 1),
+                    options: { isWholeLine: true, className: 'error-line', marginClassName: 'error-margin' },
+                })));
+                monaco.editor.setModelMarkers(editor.getModel(), 'manim-render', marks.map(m => ({
+                    startLineNumber: m.line, endLineNumber: m.line,
+                    startColumn: m.from, endColumn: m.end,
+                    message: m.message, severity: monaco.MarkerSeverity.Error,
+                })));
+            }
+            editor.onDidChangeModelContent(() => {
+                if (!marks.length) return;
+                const model = editor.getModel(), ranges = markedLines.getRanges();
+                marks.forEach((m, i) => { m.line = ranges[i] ? ranges[i].startLineNumber : 0; });
+                const left = marks.filter(m => m.line && model.getLineContent(m.line) === m.text);
+                if (left.length === marks.length) return;
+                marks = left;
+                showMarks();
+            });
+
             // Notify Swift — content changes (debounced)
             let changeTimer = null;
             editor.onDidChangeModelContent(() => {
@@ -479,12 +508,85 @@
                 }, 120);
             });
 
+            /**
+             * How many brackets are open at the end of each line (index 1 for
+             * line 1), going by the highlighter, so that brackets in strings
+             * and comments don't count.
+             */
+            function openBrackets(lines) {
+                const open = [0];
+                let depth = 0;
+                const tokens = monaco.editor.tokenize(lines.join('\n'), 'python');
+                lines.forEach((text, i) => {
+                    (tokens[i] || []).forEach((token, k, all) => {
+                        if (!/^delimiter\.(parenthesis|square|curly|bracket)/.test(token.type)) return;
+                        const end = k + 1 < all.length ? all[k + 1].offset : text.length;
+                        for (const c of text.slice(token.offset, end)) {
+                            if ('([{'.includes(c)) depth++;
+                            else if (')]}'.includes(c)) depth = Math.max(0, depth - 1);
+                        }
+                    });
+                    open.push(depth);
+                });
+                return open;
+            }
+
+            /** Whether code with this indentation below line n is in a function. */
+            function insideFunction(lines, n, indent) {
+                const width = s => s.replace(/\t/g, '    ').length;
+                let inner = width(indent);
+                for (let k = n; k > 0 && inner > 0; k--) {
+                    const text = lines[k - 1];
+                    const own = width(text.match(/^[\t ]*/)[0]);
+                    if (!/\S/.test(text) || own >= inner) continue;
+                    if (/^\s*(async\s+)?def\b/.test(text)) return true;
+                    inner = own;
+                }
+                return false;
+            }
+
             // Swift-callable API
+            let hadCode = false;
             window.__editor = {
-                setCode(code, language) {
+                /**
+                 * Puts other code in the editor. After the first time it is
+                 * an edit like any other, so undo brings back what was there
+                 * (setValue would clear the history). keepPlace: the same
+                 * code laid out anew (Format), so the cursor stays.
+                 */
+                setCode(code, language, keepPlace) {
                     const model = editor.getModel();
                     monaco.editor.setModelLanguage(model, language || 'python');
-                    model.setValue(code);
+                    if (!hadCode) {
+                        hadCode = true;
+                        model.setValue(code);
+                        return;
+                    }
+                    const place = editor.getPosition();
+                    const scroll = editor.getScrollTop();
+                    editor.pushUndoStop();
+                    editor.executeEdits('swift-set', [{
+                        range: model.getFullModelRange(),
+                        text: code,
+                        forceMoveMarkers: true,
+                    }]);
+                    editor.pushUndoStop();
+                    editor.setPosition(keepPlace && place ? model.validatePosition(place)
+                                                          : { lineNumber: 1, column: 1 });
+                    editor.setScrollTop(keepPlace ? scroll : 0);
+                    if (!keepPlace) editor.setScrollLeft(0);
+                },
+                /**
+                 * Puts the cursor on a line and shows it (Scene Outline).
+                 * Without focus, which would bring up the on-screen keyboard.
+                 */
+                goToLine(line) {
+                    const model = editor.getModel();
+                    // A line with an error may have moved since.
+                    const mark = marks.find(m => m.asked === (line | 0));
+                    const at = Math.min(Math.max(1, mark ? mark.line : line | 0), model.getLineCount());
+                    editor.setPosition({ lineNumber: at, column: 1 });
+                    editor.revealLineNearTop(at);
                 },
                 setFontSize(size) {
                     // Line height in proportion to the 13 / 20 it starts with.
@@ -503,29 +605,107 @@
                         monaco.editor.setModelLanguage(model, language || 'python');
                     }
                 },
+                /**
+                 * Adds code from outside (a picture, a sketch, an example
+                 * from Help) on lines of its own, never in the middle of a
+                 * statement. A whole script goes below the class or function
+                 * the cursor is in. Statements go where the cursor is,
+                 * indented like the code there; ones that need `self` go to
+                 * the end of a construct() if the cursor isn't in a function.
+                 */
                 insertCode(code) {
-                    const selection = editor.getSelection();
                     const model = editor.getModel();
-                    // Re-indent a multi-line insert to the cursor line's
-                    // leading whitespace. executeEdits splices verbatim and
-                    // does NOT auto-reindent, so without this only line 1
-                    // inherits the cursor indent and a snippet pasted inside
-                    // a `def construct(self):` body raises IndentationError.
-                    let text = code;
-                    if (model && code.indexOf('\n') !== -1) {
-                        const lineText = model.getLineContent(selection.startLineNumber);
-                        const indent = (lineText.match(/^[\t ]*/) || [''])[0];
-                        if (indent) {
-                            text = code.split('\n')
-                                .map((ln, i) => (i === 0 || ln.length === 0) ? ln : indent + ln)
-                                .join('\n');
+                    const lines = model.getLinesContent();
+                    const count = lines.length;
+                    const line = n => lines[n - 1];
+                    const blank = n => !/\S/.test(line(n));
+                    const indentOf = n => line(n).match(/^[\t ]*/)[0];
+                    const width = indent => indent.replace(/\t/g, '    ').length;
+                    const open = openBrackets(lines);              // after line n
+                    const goesOn = n => n > 1 && open[n - 1] > 0;  // a statement from above
+                    const startOf = n => { while (goesOn(n)) n--; return n; };
+                    const endOf = n => { while (n < count && open[n] > 0) n++; return n; };
+                    /** The indentation of code that follows statement line n. */
+                    const below = n => {
+                        const colon = /:\s*(#.*)?$/.test(line(endOf(n)));
+                        return indentOf(startOf(n)) + (colon ? '    ' : '');
+                    };
+                    /** The last code line of the block below line n. */
+                    const endOfBlock = n => {
+                        let last = endOf(n);
+                        for (let k = last + 1; k <= count; k++) {
+                            if (blank(k)) continue;
+                            if (!goesOn(k) && width(indentOf(k)) <= width(indentOf(n))) break;
+                            last = k;
+                        }
+                        return last;
+                    };
+                    const codeAbove = n => { while (n > 0 && blank(n)) n--; return n; };
+
+                    const at = editor.getPosition();
+                    const text = code.replace(/^\n+|\s+$/g, '');
+                    let after, indent = '';
+                    if (/^(class|def|async def|@|from\s+\S+\s+import\s+\*)/m.test(text)) {
+                        after = at.lineNumber;
+                        while (after < count && (blank(after + 1) || goesOn(after + 1)
+                                                 || indentOf(after + 1) !== '')) after++;
+                        after = codeAbove(after);
+                    } else {
+                        const above = codeAbove(at.lineNumber);
+                        if (above === 0) {
+                            after = 0;
+                        } else if (blank(at.lineNumber)) {
+                            after = at.lineNumber - 1;
+                            indent = line(at.lineNumber) || below(startOf(above));
+                        } else if (at.column - 1 <= indentOf(at.lineNumber).length && !goesOn(at.lineNumber)) {
+                            after = at.lineNumber - 1;
+                            indent = indentOf(at.lineNumber);
+                        } else {
+                            after = endOf(at.lineNumber);
+                            indent = below(startOf(at.lineNumber));
+                        }
+                        if (/\bself\./.test(text) && !insideFunction(lines, after, indent)) {
+                            // Of the scene the cursor is in or below, else the first.
+                            let def = 0, scene = 1;
+                            for (let n = 1; n <= count; n++) {
+                                if (/^\s*class\b/.test(line(n))) scene = n;
+                                if (/^\s*(async\s+)?def\s+construct\b/.test(line(n))
+                                    && (!def || scene <= at.lineNumber)) def = n;
+                            }
+                            if (def) {
+                                after = endOfBlock(def);
+                                indent = after > endOf(def) ? indentOf(endOf(def) + 1) : below(def);
+                                for (let n = endOf(def) + 1; n <= after; n++) {
+                                    if (!blank(n)) { indent = indentOf(n); break; }
+                                }
+                            }
                         }
                     }
-                    editor.executeEdits('swift-apply', [{
-                        range: selection,
-                        text: text,
-                        forceMoveMarkers: true,
-                    }]);
+
+                    const script = indent === '' && /^(class|def|async def|@|from\s+\S+\s+import\s+\*)/m.test(text);
+                    const body = text.split('\n').map(s => s ? indent + s : s).join('\n');
+                    // An empty line at the cursor is used up.
+                    const useLine = !script && after < count && after + 1 === at.lineNumber && blank(after + 1);
+                    let range, put;
+                    if (useLine) {
+                        range = new monaco.Range(after + 1, 1, after + 1, model.getLineMaxColumn(after + 1));
+                        put = body;
+                    } else if (after === 0) {
+                        range = new monaco.Range(1, 1, 1, 1);
+                        put = body + '\n' + (script && model.getValue() ? '\n\n' : '');
+                    } else {
+                        const end = model.getLineMaxColumn(after);
+                        range = new monaco.Range(after, end, after, end);
+                        put = (script ? '\n\n\n' : '\n') + body;
+                    }
+                    editor.pushUndoStop();
+                    editor.executeEdits('swift-insert', [{ range: range, text: put, forceMoveMarkers: true }]);
+                    editor.pushUndoStop();
+                    // The cursor goes to the end of what is new.
+                    const first = after === 0 ? 1 : after + (useLine ? 1 : script ? 3 : 1);
+                    const last = first + text.split('\n').length - 1;
+                    editor.setPosition({ lineNumber: last, column: model.getLineMaxColumn(last) });
+                    editor.revealRangeInCenterIfOutsideViewport(new monaco.Range(first, 1, last, 1));
                 },
                 getText() {
                     return editor.getValue();
@@ -630,37 +810,24 @@
                  * registered through getAction (rare).
                  */
                 /**
-                 * Replace the diagnostic markers on the buffer.
-                 * `markers` is an array of {line, column, message,
-                 * severity?}. severity defaults to Error (8).
-                 * Pass an empty array to clear.
+                 * Marks the lines a run failed on. `markers` is an array
+                 * of {line, column, message}; column 1 means the whole
+                 * line. An empty array clears them.
                  */
                 setMarkers(markers) {
-                    var model = editor.getModel();
-                    if (!model) return;
-                    var owner = 'manim-render';
-                    if (!Array.isArray(markers) || markers.length === 0) {
-                        monaco.editor.setModelMarkers(model, owner, []);
-                        return;
-                    }
-                    var sev = (monaco.MarkerSeverity && monaco.MarkerSeverity.Error) || 8;
-                    var out = markers.map(function(m) {
-                        var line = Math.max(1, m.line | 0);
-                        var col  = Math.max(1, (m.column | 0) || 1);
-                        return {
-                            startLineNumber: line,
-                            endLineNumber:   line,
-                            startColumn:     col,
-                            endColumn:       col + 1,
-                            message:         String(m.message || 'Error'),
-                            severity:        m.severity || sev,
-                        };
+                    const model = editor.getModel();
+                    marks = (Array.isArray(markers) ? markers : []).map(m => {
+                        const line = Math.min(Math.max(1, m.line | 0), model.getLineCount());
+                        const first = model.getLineFirstNonWhitespaceColumn(line) || 1;
+                        const end = Math.max(model.getLineLastNonWhitespaceColumn(line), first + 1);
+                        // The line's code, or from where the error says it is.
+                        const from = Math.max(first, Math.min(m.column | 0, end - 1));
+                        return { asked: m.line | 0, line, from, end,
+                                 text: model.getLineContent(line),
+                                 message: String(m.message || 'Error') };
                     });
-                    monaco.editor.setModelMarkers(model, owner, out);
-                    // Reveal the first marker so the gutter dot is in view.
-                    if (out.length > 0) {
-                        editor.revealLineInCenterIfOutsideViewport(out[0].startLineNumber);
-                    }
+                    showMarks();
+                    if (marks.length) editor.revealLineInCenterIfOutsideViewport(marks[0].line);
                 },
                 runAction(actionId) {
                     if (!actionId) return;

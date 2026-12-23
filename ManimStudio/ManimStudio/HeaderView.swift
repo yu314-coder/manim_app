@@ -21,16 +21,9 @@ struct HeaderView: View {
     /// Opens the full-screen presentation cover (handled in ContentView).
     var onPresent: () -> Void
 
-    // Persisted across launches and read by PythonRuntime before each
-    // render. The GPU toggle now drives BOTH:
-    //   • encode  — h264_videotoolbox (hardware) vs mpeg4 (software)
-    //   • render  — CairoMetal GPU rasterization vs software cairo
-    //               (falls back to software cairo if the shim can't load)
-    // Default ON. Hardware encode is ~5× faster; CairoMetal draws a frame
-    // faster than software cairo at 1080p and uses less memory at 8K
-    // (at 4K/8K the encoder sets the pace — lower FPS is the speed lever).
+    /// Frames of 4K and larger are drawn with Metal (manimstudio_gpu.py reads
+    /// it through AppState). The encoder has its own setting in Controls.
     @AppStorage("manim_gpu_on") private var gpuOn = true
-    @State private var autosaveText = "Autosaved"
 
     // Persistent UI state — used by the Settings sheet.
     @AppStorage("manim_accent_hex") private var accentHex: String = "6366F1"
@@ -44,6 +37,7 @@ struct HeaderView: View {
     @State private var showSettings = false
     @State private var showColors   = false
     @State private var showSketch   = false
+    @State private var showLog      = false
     /// Non-nil while Help is open: the section it opened on. Driving the
     /// sheet from this (`.sheet(item:)`) rather than a Bool plus a separate
     /// tab is deliberate: `.sheet(isPresented:)` builds its content from the
@@ -61,6 +55,7 @@ struct HeaderView: View {
     /// something to play, which includes a cold launch where nothing has
     /// been rendered yet this session.
     @ObservedObject private var library = RenderLibraryStore.shared
+    @ObservedObject private var latex = LaTeXStatus.shared
 
     /// iPhone gets a stripped-down single-line header — three-block
     /// layout with title + scene picker + render/preview/stop only.
@@ -98,18 +93,22 @@ struct HeaderView: View {
         }
         .sheet(item: $helpSheetTab) { HelpSheet(startTab: $0) }
         .sheet(isPresented: $showSketch) { SketchSheetView() }
+        .sheet(isPresented: $showLog) {
+            if let url = CrashLogger.shared.fileURL {
+                NavigationStack {
+                    LogViewerView(url: url).toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showLog = false }
+                        }
+                    }
+                }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .menuOpenSketch))       { _ in showSketch = true }
         .onReceive(NotificationCenter.default.publisher(for: .menuHelpOpenHelp))     { _ in openHelp() }
         .onReceive(NotificationCenter.default.publisher(for: .menuHelpShortcuts))    { _ in openHelp(.shortcuts) }
         .onReceive(NotificationCenter.default.publisher(for: .menuHelpOpenSettings)) { _ in showSettings = true }
-        .onReceive(NotificationCenter.default.publisher(for: .menuHelpOpenLog)) { _ in
-            if let url = CrashLogger.shared.fileURL {
-                let dir = url.deletingLastPathComponent().path
-                if let u = URL(string: "shareddocuments://\(dir)") {
-                    UIApplication.shared.open(u)
-                }
-            }
-        }
+        .onReceive(NotificationCenter.default.publisher(for: .menuHelpOpenLog))      { _ in showLog = true }
     }
 
     // MARK: compact (iPhone)
@@ -117,35 +116,24 @@ struct HeaderView: View {
     private var compactBody: some View {
         HStack(spacing: 8) {
             // App icon as a more menu — taps open settings/help/etc.
-            Menu {
-                Button { onNew() }  label: { Label("New File",  systemImage: "doc.badge.plus") }
-                Button { onOpen() } label: { Label("Open…",     systemImage: "folder") }
-                Button { onSave() } label: { Label("Save…",     systemImage: "square.and.arrow.down") }
-                Divider()
-                Toggle(isOn: $gpuOn) { Label("GPU acceleration", systemImage: "bolt.fill") }
-                Button { showColors = true }  label: { Label("Accent color", systemImage: "paintpalette") }
-                Divider()
-                Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
-                Button { openHelp() } label: {
-                    Label(helpHasNews ? "Help · What's New" : "Help",
-                          systemImage: helpHasNews ? "sparkles" : "questionmark.circle")
-                }
-            } label: {
-                Text("🎬").font(.system(size: 20))
-                    .frame(width: 34, height: 34)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Theme.bgTertiary))
-            }
+            appMenu
             .popover(isPresented: $showColors, arrowEdge: .bottom) {
                 ColorPanelPopover(accentHex: $accentHex)
             }
 
-            scenePicker(compact: false)
+            // Takes what the buttons leave; a long name is cut.
+            scenePicker(.fits)
+                .layoutPriority(1)
 
             // Live memory sparkline, centred between the scene picker and
             // the Run button — the iPhone equivalent of the iPad RAM HUD.
-            Spacer(minLength: 6)
-            CompactRAMGraph()
-            Spacer(minLength: 6)
+            // Only the number beside a long name.
+            Spacer(minLength: 0)
+            ViewThatFits(in: .horizontal) {
+                CompactRAMGraph()
+                CompactRAMGraph(graph: false)
+            }
+            Spacer(minLength: 0)
 
             // Render / Preview / Stop — iconified versions to fit.
             Button(action: onRender) {
@@ -153,14 +141,16 @@ struct HeaderView: View {
                     Image(systemName: "play.fill").font(.system(size: 11, weight: .bold))
                     Text("Run").font(.system(size: 12, weight: .semibold))
                 }
+                .fixedSize()
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12).padding(.vertical, 7)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Theme.signatureGradient))
             }
             .buttonStyle(.plain)
+            .dimmed(isRendering)
             .help("Render (⌘R)")
-            // Preview hides while rendering (you can't preview mid-render) —
-            // which also frees header width for the now-labelled RAM pill.
+            // Stop takes Preview's place, never Run's: a second tap on Run
+            // must not stop what the first one started.
             if !isRendering {
                 Button(action: onPreview) {
                     Image(systemName: "eye")
@@ -171,6 +161,7 @@ struct HeaderView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Preview (⇧⌘R)")
+                .accessibilityLabel("Preview")
             }
             if isRendering {
                 Button(action: onStop) {
@@ -183,7 +174,8 @@ struct HeaderView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isStopping)
-                .help(isStopping ? "Stopping — aborting at the next frame" : "Stop")
+                .help(isStopping ? "Stopping…" : "Stop (⌘.)")
+                .accessibilityLabel(isStopping ? "Stopping" : "Stop")
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
@@ -196,14 +188,55 @@ struct HeaderView: View {
 
     // MARK: regular (iPad)
 
+    /// How much of the header there is, most first.
+    private enum Room {
+        /// The title too.
+        case all
+        /// The title gives way first,
+        case buttons
+        /// then the words on the buttons (an iPad held upright, the iPhone
+        /// Duo opened flat),
+        case icons
+        /// then the file buttons and Colors, into the menu behind the app's
+        /// icon (an iPad mini held upright, a narrow window).
+        case menu
+    }
+
     private var regularBody: some View {
-        HStack(spacing: 16) {
-            // LEFT — logo + title + autosave. In a narrower window (the
-            // iPhone Duo opened flat) the words give way to the buttons:
-            // title first, then the autosave label, never wrapped.
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
+        // Measured as a whole. In parts, the smallest of each together were
+        // still wider than an iPad mini, and Settings and Help off the screen.
+        ViewThatFits(in: .horizontal) {
+            regularRow(.all)
+            regularRow(.buttons)
+            regularRow(.icons)
+            regularRow(.menu)
+        }
+        // Here rather than on the Colors button, which every version has.
+        .popover(isPresented: $showColors, attachmentAnchor: .rect(.bounds), arrowEdge: .top) {
+            ColorPanelPopover(accentHex: $accentHex)
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity)
+        .frame(height: 52)
+        .background(
+            Theme.bgSecondary
+                .overlay(Rectangle().fill(Theme.borderSubtle).frame(height: 1), alignment: .bottom)
+        )
+    }
+
+    private func regularRow(_ room: Room) -> some View {
+        // An iPad held upright (820 points) has room for the icons only when
+        // they stand closer together.
+        let close = room == .icons || room == .menu
+        return HStack(spacing: close ? 9 : 16) {
+            // LEFT — logo + title + autosave.
+            HStack(spacing: 10) {
+                if room == .menu {
+                    appMenu
+                } else {
                     Text("🎬").font(.system(size: 22))
+                }
+                if room == .all {
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Manim Animation Studio")
                             .font(.system(size: 14, weight: .semibold))
@@ -213,49 +246,17 @@ struct HeaderView: View {
                             .foregroundStyle(Theme.textDim)
                     }
                     .fixedSize()
-                    autosaveBadge(label: true)
                 }
-                HStack(spacing: 10) {
-                    Text("🎬").font(.system(size: 22))
-                    autosaveBadge(label: true)
-                }
-                HStack(spacing: 10) {
-                    Text("🎬").font(.system(size: 22))
-                    autosaveBadge(label: false)
-                }
-                .fixedSize()
+                autosaveBadge(label: room == .all || room == .buttons)
             }
 
-            Spacer(minLength: 12)
-
-            // CENTER — file ops, render/preview/stop, GPU, colors. Gets the
-            // room first; where it's short (the iPhone Duo opened flat, with
-            // Present showing) Preview and Present keep only their icons and
-            // a long scene name is cut short, rather than the header running
-            // off both sides of the screen.
-            ViewThatFits(in: .horizontal) {
-                centerControls(compact: false)
-                centerControls(compact: true)
-            }
-            .layoutPriority(1)
-            // Here rather than on the Colors button, which both versions have.
-            .popover(isPresented: $showColors) {
-                ColorPanelPopover(accentHex: $accentHex)
-            }
-
-            Spacer(minLength: 12)
+            Spacer(minLength: close ? 6 : 12)
+            centerControls(room)
+            Spacer(minLength: close ? 6 : 12)
 
             // RIGHT — LaTeX status, settings, theme toggle, help
             HStack(spacing: 8) {
-                HStack(spacing: 4) {
-                    Image(systemName: "function").font(.system(size: 10))
-                    Text("LaTeX").font(.system(size: 10, weight: .medium))
-                }
-                .fixedSize()
-                .foregroundStyle(Theme.success)
-                .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(Capsule().fill(Theme.success.opacity(0.12)))
-                .overlay(Capsule().stroke(Theme.success.opacity(0.4), lineWidth: 1))
+                latexBadge(label: room != .menu)
 
                 headerBtn("gearshape", "Settings") { showSettings.toggle() }
                 headerBtn("questionmark.circle",
@@ -281,27 +282,34 @@ struct HeaderView: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .frame(height: 52)
-        .background(
-            Theme.bgSecondary
-                .overlay(Rectangle().fill(Theme.borderSubtle).frame(height: 1), alignment: .bottom)
-        )
     }
 
-    private func centerControls(compact: Bool) -> some View {
-        HStack(spacing: 6) {
-            headerBtn("doc.badge.plus", "New",  action: onNew)
-            headerBtn("folder",         "Open", action: onOpen)
-            headerBtn("square.and.arrow.down", "Save", action: onSave)
-            headerBtn("scribble.variable", "Sketch with Apple Pencil") { showSketch = true }
-            Divider().frame(height: 18).background(Theme.borderSubtle)
+    private func centerControls(_ room: Room) -> some View {
+        let iconsOnly = room == .icons || room == .menu
+        return HStack(spacing: 6) {
+            if room != .menu {
+                headerBtn("doc.badge.plus", "New",  action: onNew)
+                headerBtn("folder",         "Open", action: onOpen)
+                headerBtn("square.and.arrow.down", "Save", action: onSave)
+                headerBtn("scribble.variable", "Sketch with Apple Pencil") { showSketch = true }
+                Divider().frame(height: 18).background(Theme.borderSubtle)
+            }
 
-            scenePicker(compact: compact)
-            primaryBtn(label: "Render", icon: "play.fill", shortcut: "F5",
+            // On an upright iPad a longer name would cost the file buttons.
+            scenePicker(room == .icons ? .upTo(60) : room == .menu ? .upTo(110) : .full)
+            primaryBtn(label: "Render", icon: "play.fill", shortcut: "⌘R",
                        action: onRender)
-            secondaryBtn(label: "Preview", icon: "eye", shortcut: "F6", compact: compact,
+                .dimmed(isRendering)
+            // Stop takes Preview's place, and its size: nothing moves under
+            // the finger when a render starts.
+            secondaryBtn(label: "Preview", icon: "eye", shortcut: "⇧⌘R", compact: iconsOnly,
                          action: onPreview)
+                .opacity(isRendering ? 0 : 1)
+                .disabled(isRendering)
+                .accessibilityHidden(isRendering)
+                .overlay {
+                    if isRendering { stopBtn(compact: iconsOnly) }
+                }
             // Present — distraction-free looping playback with a
             // library strip for earlier renders (external-display
             // routing). iPad-only (regularBody); hidden only when there
@@ -310,14 +318,8 @@ struct HeaderView: View {
                 secondaryBtn(
                     label: externalDisplay.isConnected ? "Present on TV" : "Present",
                     icon: externalDisplay.isConnected ? "tv.fill" : "play.rectangle.on.rectangle",
-                    shortcut: "⌥⌘P", compact: compact,
+                    shortcut: "⌥⌘P", compact: iconsOnly,
                     action: onPresent)
-            }
-            if isRendering {
-                dangerBtn(label: isStopping ? "Stopping…" : "Stop",
-                          icon: isStopping ? "hourglass" : "stop.fill",
-                          action: onStop)
-                    .disabled(isStopping)
             }
 
             Divider().frame(height: 18).background(Theme.borderSubtle)
@@ -343,12 +345,70 @@ struct HeaderView: View {
                             radius: 6)
             }
             .buttonStyle(.plain)
-            .help(gpuOn ? "GPU acceleration ON (Metal render + hardware encode)"
-                        : "GPU acceleration OFF (software render + encode)")
+            .help(gpuOn ? "GPU acceleration is on: frames of 4K and larger are drawn with Metal"
+                        : "GPU acceleration is off")
+            .accessibilityLabel("GPU acceleration")
+            .accessibilityValue(gpuOn ? "On" : "Off")
 
             // Colors → opens accent color picker.
-            headerBtn("paintpalette", "Colors") { showColors.toggle() }
+            if room != .menu {
+                headerBtn("paintpalette", "Colors") { showColors.toggle() }
+            }
         }
+    }
+
+    /// The app's icon with everything behind it that has no button of its own.
+    private var appMenu: some View {
+        Menu {
+            Button { onNew() }  label: { Label("New File",  systemImage: "doc.badge.plus") }
+            Button { onOpen() } label: { Label("Open…",     systemImage: "folder") }
+            Button { onSave() } label: { Label("Save…",     systemImage: "square.and.arrow.down") }
+            Button { showSketch = true } label: { Label("Sketch", systemImage: "scribble.variable") }
+            Divider()
+            if compact {
+                Toggle(isOn: $gpuOn) { Label("GPU acceleration", systemImage: "bolt.fill") }
+            }
+            Button { showColors = true }  label: { Label("Accent color", systemImage: "paintpalette") }
+            if compact {
+                Divider()
+                Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                Button { openHelp() } label: {
+                    Label(helpHasNews ? "Help · What's New" : "Help",
+                          systemImage: helpHasNews ? "sparkles" : "questionmark.circle")
+                }
+            }
+        } label: {
+            Text("🎬").font(.system(size: 20))
+                .frame(width: 34, height: 34)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Theme.bgTertiary))
+        }
+        .accessibilityLabel("Menu")
+    }
+
+    /// What the LaTeX engine is doing. It takes most of a gigabyte, so it
+    /// is only there once the code uses it.
+    private func latexBadge(label: Bool) -> some View {
+        let (color, says): (Color, String) = switch latex.state {
+        case .unloaded: (Theme.textDim, "LaTeX loads by itself when your code uses it")
+        case .loading:  (Theme.amber, "LaTeX is loading")
+        case .ready:    (Theme.success, "LaTeX is ready")
+        case .failed:   (Theme.error, "LaTeX couldn't start. The next formula tries again.")
+        }
+        return HStack(spacing: 4) {
+            // One width for all states: the header's buttons moved aside when
+            // LaTeX began to load.
+            Image(systemName: latex.state == .loading ? "hourglass" : "function").font(.system(size: 10))
+                .frame(width: 15)
+            if label { Text("LaTeX").font(.system(size: 10, weight: .medium)) }
+        }
+        .fixedSize()
+        .foregroundStyle(color)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Capsule().fill(color.opacity(0.12)))
+        .overlay(Capsule().stroke(color.opacity(0.4), lineWidth: 1))
+        .help(says)
+        .accessibilityElement()
+        .accessibilityLabel(says)
     }
 
     /// Green dot, and "Autosaved" unless there's no room for it.
@@ -356,20 +416,24 @@ struct HeaderView: View {
         HStack(spacing: 4) {
             Circle().fill(Theme.success).frame(width: 6, height: 6)
             if label {
-                Text(autosaveText).font(.system(size: 10)).foregroundStyle(Theme.textSecondary)
+                Text("Autosaved").font(.system(size: 10)).foregroundStyle(Theme.textSecondary)
                     .fixedSize()
             }
         }
         .padding(.horizontal, label ? 8 : 6).padding(.vertical, label ? 3 : 6)
         .background(Capsule().fill(Theme.bgTertiary))
-        .help(autosaveText)
+        .help("Your code is saved as you type")
     }
 
     // MARK: scene picker
 
-    @ViewBuilder
-    private func scenePicker(compact: Bool) -> some View {
-        Menu {
+    /// How much room the chosen scene's name gets: all it needs, no more than
+    /// so much, or what there is.
+    private enum PickerWidth: Equatable { case full, upTo(CGFloat), fits }
+
+    private func scenePicker(_ width: PickerWidth) -> some View {
+        let most: CGFloat? = if case .upTo(let points) = width { points } else { nil }
+        return Menu {
             Button {
                 selectedScene = ""
             } label: {
@@ -398,8 +462,8 @@ struct HeaderView: View {
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .fixedSize(horizontal: !compact, vertical: false)
-                    .frame(maxWidth: compact ? 80 : nil)
+                    .fixedSize(horizontal: width == .full, vertical: false)
+                    .frame(maxWidth: most)
                 Image(systemName: "chevron.down").font(.system(size: 9))
             }
             .foregroundStyle(Theme.textPrimary)
@@ -433,11 +497,12 @@ struct HeaderView: View {
         .buttonStyle(.plain)
         .hoverEffect(.highlight)   // trackpad pointer feedback on iPad
         .help(tooltip)
+        .accessibilityLabel(tooltip)
     }
 
     @ViewBuilder
     private func primaryBtn(label: String, icon: String, shortcut: String, action: @escaping () -> Void) -> some View {
-        // Shortcut badge dropped — the menu bar surfaces ⌘R / F5 etc.
+        // Shortcut badge dropped — the menu bar shows the shortcuts.
         // Inline badge + label was forcing truncation on iPad headers.
         Button(action: action) {
             HStack(spacing: 6) {
@@ -479,18 +544,34 @@ struct HeaderView: View {
         .accessibilityLabel(label)
     }
 
-    @ViewBuilder
-    private func dangerBtn(label: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    /// As large as the button it takes the place of.
+    private func stopBtn(compact: Bool) -> some View {
+        Button(action: onStop) {
             HStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 11))
-                Text(label).font(.system(size: 12, weight: .semibold))
+                Image(systemName: isStopping ? "hourglass" : "stop.fill").font(.system(size: 11))
+                if !compact {
+                    Text(isStopping ? "Stopping…" : "Stop")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.error))
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(RoundedRectangle(cornerRadius: 8).fill(isStopping ? Theme.amber : Theme.error))
         }
         .buttonStyle(.plain)
+        .disabled(isStopping)
+        .help(isStopping ? "Stopping…" : "Stop (⌘.)")
+        .accessibilityLabel(isStopping ? "Stopping" : "Stop")
+    }
+}
+
+private extension View {
+    /// Out of reach, and looking it, while a render runs.
+    func dimmed(_ on: Bool) -> some View {
+        disabled(on).opacity(on ? 0.4 : 1)
     }
 }
 
@@ -514,11 +595,7 @@ private struct SettingsSheet: View {
     /// Read by BackgroundTaskGuard when a render starts.
     @AppStorage("manim_keep_awake")    private var keepAwake = true
 
-    /// Quick accent presets (default indigo first). Uppercase hex so the
-    /// selected-ring comparison against accentHex.uppercased() matches.
-    private static let accentPresets = ["6366F1", "8B5CF6", "EC4899", "F43F5E",
-                                        "F59E0B", "10B981", "06B6D4", "3B82F6"]
-
+    @FocusState private var typingSize: Bool
     @State private var confirmReset = false
     @State private var confirmClearOutputs = false
     @State private var confirmClearLogs = false
@@ -529,34 +606,8 @@ private struct SettingsSheet: View {
             Form {
                 // — Accent ————————————————————————————————————
                 Section {
-                    HStack {
-                        Text("Hex")
-                        Spacer()
-                        TextField("Hex", text: $accentHex)
-                            .frame(width: 90)
-                            .multilineTextAlignment(.trailing)
-                            .font(.system(size: 13, design: .monospaced))
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Circle()
-                            .fill(Color(hex: accentHex) ?? .indigo)
-                            .frame(width: 18, height: 18)
-                            .overlay(Circle().stroke(Color.secondary.opacity(0.3), lineWidth: 1))
-                    }
-                    HStack(spacing: 12) {
-                        ForEach(Self.accentPresets, id: \.self) { hx in
-                            Button { accentHex = hx } label: {
-                                Circle()
-                                    .fill(Color(hex: hx) ?? .gray)
-                                    .frame(width: 26, height: 26)
-                                    .overlay(Circle().stroke(.white,
-                                        lineWidth: accentHex.uppercased() == hx ? 2 : 0))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 2)
+                    AccentPicker(hex: $accentHex)
+                        .padding(.vertical, 2)
                     // Live preview — retints the instant the accent changes.
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Theme.accentGradient(forHex: accentHex))
@@ -567,7 +618,7 @@ private struct SettingsSheet: View {
                 } header: {
                     Text("Accent colour")
                 } footer: {
-                    Text("Tints buttons, highlights, selection and the signature gradient across the app. The app uses a fixed dark theme.")
+                    Text("Tints buttons, highlights and selection across the app.")
                 }
 
                 // — Render Log ─────────────────────────────────────
@@ -593,7 +644,7 @@ private struct SettingsSheet: View {
                               systemImage: "sun.max")
                     }
                     Toggle(isOn: $gpuOn) {
-                        Label("GPU acceleration (Metal + VideoToolbox)",
+                        Label("GPU acceleration (4K and larger)",
                               systemImage: "bolt.fill")
                     }
                     Picker(selection: $finalQuality) {
@@ -606,25 +657,30 @@ private struct SettingsSheet: View {
                         HStack {
                             Label("Width", systemImage: "arrow.left.and.right")
                             Spacer()
-                            TextField("W", value: $customWidth, format: .number)
+                            TextField("W", value: $customWidth, format: .number.grouping(.never))
                                 .keyboardType(.numberPad)
+                                .focused($typingSize)
                                 .multilineTextAlignment(.trailing).frame(width: 90)
                         }
                         HStack {
                             Label("Height", systemImage: "arrow.up.and.down")
                             Spacer()
-                            TextField("H", value: $customHeight, format: .number)
+                            TextField("H", value: $customHeight, format: .number.grouping(.never))
                                 .keyboardType(.numberPad)
+                                .focused($typingSize)
                                 .multilineTextAlignment(.trailing).frame(width: 90)
                         }
                     }
                     Picker(selection: $finalFPS) {
-                        ForEach([24, 30, 60, 120], id: \.self) { Text("\($0) fps").tag($0) }
+                        // With the one in use, or the row would be blank.
+                        ForEach(Set([24, 30, 60, 120, finalFPS]).sorted(), id: \.self) { Text("\($0) fps").tag($0) }
                     } label: {
                         Label("Final FPS", systemImage: "speedometer")
                     }
                     Picker(selection: $format) {
-                        ForEach(["mp4", "gif", "html"], id: \.self) { Text($0).tag($0) }
+                        ForEach(["mp4", "mov", "gif", "html"], id: \.self) {
+                            Text(ControlsSidebar.title($0)).tag($0)
+                        }
                     } label: {
                         Label("Output format", systemImage: "doc")
                     }
@@ -684,8 +740,8 @@ private struct SettingsSheet: View {
                     }
                     .buttonStyle(.plain)
                     .contentShape(Rectangle())
-                    LabeledContent("Manim",        value: "0.20.1")
-                    LabeledContent("Python",       value: "3.14")
+                    LabeledContent("Manim",        value: BundledPackages.manimVersion)
+                    LabeledContent("Python",       value: BundledPackages.pythonVersion)
                     LabeledContent("Device",       value: deviceModel())
                     Link(destination: URL(string: "https://docs.manim.community/")!) {
                         Label("Manim documentation",
@@ -734,22 +790,29 @@ private struct SettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+                // The number pad has no Return key.
+                ToolbarItemGroup(placement: .keyboard) {
+                    if typingSize {
+                        Spacer()
+                        Button("Done") { typingSize = false }
+                    }
+                }
             }
-            .confirmationDialog("Reset every preference?",
+            .confirmationDialog("Reset every setting?",
                                 isPresented: $confirmReset,
                                 titleVisibility: .visible) {
                 Button("Reset", role: .destructive) { resetAllSettings() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Theme, accent, render presets, GPU toggle, fonts.\nDoes not delete files in Documents.")
+                Text("Colours, fonts, layout and render settings go back to how they were at first. Your code and files stay.")
             }
             .confirmationDialog("Delete all rendered outputs?",
                                 isPresented: $confirmClearOutputs,
                                 titleVisibility: .visible) {
-                Button("Delete", role: .destructive) { clearOutputs() }
+                Button("Delete", role: .destructive) { RenderLibraryStore.shared.deleteAll() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Removes everything in Documents/ToolOutputs/. Renders cannot be recovered.")
+                Text("Every render and preview is deleted. This can't be undone.")
             }
             .confirmationDialog("Clear log file?",
                                 isPresented: $confirmClearLogs,
@@ -768,29 +831,13 @@ private struct SettingsSheet: View {
     // MARK: actions
 
     private func resetAllSettings() {
-        let keys = ["manim_theme_mode", "manim_accent_hex",
-                    "manim_terminal_font", "manim_terminal_font_family",
-                    "manim_gpu_on",
-                    "manim_final_quality", "manim_final_fps",
-                    "manim_preview_quality", "manim_preview_fps",
-                    "manim_format", "manim_quality", "manim_fps"]
-        for k in keys { UserDefaults.standard.removeObject(forKey: k) }
-        accentHex = "6366F1"
-        terminalFontSize = 13
-        terminalFontFamily = "Menlo"
-        gpuOn = true
-        finalQuality = "1080p"
-        finalFPS = 30
-        format = "mp4"
-    }
-
-    private func clearOutputs() {
-        guard let docs = FileManager.default.urls(for: .documentDirectory,
-                                                  in: .userDomainMask).first else { return }
-        let dir = docs.appendingPathComponent("ToolOutputs")
-        if let entries = try? FileManager.default.contentsOfDirectory(at: dir,
-                                                                       includingPropertiesForKeys: nil) {
-            for u in entries { try? FileManager.default.removeItem(at: u) }
+        for key in ["manim_accent_hex", "manim_terminal_font", "manim_terminal_font_family", "editor_font_size",
+                    "manim_gpu_on", "manim_keep_awake",
+                    "manim_preview_quality", "manim_preview_fps", "manim_final_quality", "manim_final_fps",
+                    "manim_format", "manim_custom_width", "manim_custom_height",
+                    "manim_video_codec", "manim_queue_depth", "manim_queue_budget_mb",
+                    "manim_ws_sidebar_open", "manim_ws_hsplit", "manim_ws_vsplit"] {
+            UserDefaults.standard.removeObject(forKey: key)
         }
     }
 
@@ -815,62 +862,74 @@ private struct SettingsSheet: View {
 
 private struct ColorPanelPopover: View {
     @Binding var accentHex: String
-    private let presets: [String] = [
-        "6366F1", // indigo
-        "A855F7", // violet
-        "EC4899", // pink
-        "F43F5E", // rose
-        "F59E0B", // amber
-        "10B981", // emerald
-        "14B8A6", // teal
-        "06B6D4", // cyan
-        "3B82F6", // blue
-        "8B5CF6", // purple
-    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Accent color").font(.system(size: 13, weight: .semibold))
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(28), spacing: 8), count: 5),
-                      spacing: 8) {
-                ForEach(presets, id: \.self) { hex in
-                    Button {
-                        accentHex = hex
-                    } label: {
-                        Circle()
-                            .fill(Color(hex: hex) ?? .indigo)
-                            .frame(width: 28, height: 28)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(.white,
-                                                  lineWidth: accentHex == hex ? 2 : 0)
-                            )
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(Color.black.opacity(0.18),
-                                                  lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            HStack {
-                Text("#")
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                TextField("Hex", text: $accentHex)
-                    .font(.system(size: 12, design: .monospaced))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .frame(width: 80)
-                Circle()
-                    .fill(Color(hex: accentHex) ?? .indigo)
-                    .frame(width: 18, height: 18)
-                    .overlay(Circle().stroke(Color.secondary.opacity(0.3), lineWidth: 1))
-            }
+            Text("Accent colour").font(.system(size: 13, weight: .semibold))
+            AccentPicker(hex: $accentHex)
         }
         .padding(14)
         .frame(minWidth: 240)
+        .presentationCompactAdaptation(.popover)
+    }
+}
+
+/// The accent colours to choose from, and a field for any other.
+private struct AccentPicker: View {
+    @Binding var hex: String
+    /// What is in the field. Only a whole colour becomes the accent.
+    @State private var typed = ""
+    @FocusState private var typing: Bool
+
+    private static let presets = [
+        ("Indigo", "6366F1"), ("Purple", "8B5CF6"), ("Violet", "A855F7"), ("Pink", "EC4899"), ("Rose", "F43F5E"),
+        ("Amber", "F59E0B"), ("Emerald", "10B981"), ("Teal", "14B8A6"), ("Cyan", "06B6D4"), ("Blue", "3B82F6"),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(30), spacing: 12), count: 5),
+                      alignment: .leading, spacing: 10) {
+                ForEach(Self.presets, id: \.1) { name, preset in
+                    let chosen = hex.uppercased() == preset
+                    Button { hex = preset } label: {
+                        Circle()
+                            .fill(Color(hex: preset) ?? .indigo)
+                            .frame(width: 30, height: 30)
+                            .overlay(Circle().strokeBorder(.white, lineWidth: chosen ? 2.5 : 0))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(name)
+                    .accessibilityAddTraits(chosen ? .isSelected : [])
+                }
+            }
+            HStack(spacing: 4) {
+                Text("#").foregroundStyle(.secondary)
+                TextField("6366F1", text: $typed)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .focused($typing)
+                    .frame(width: 80)
+                    .accessibilityLabel("Colour as a hex number")
+                Circle()
+                    .fill(Color(hex: hex) ?? .indigo)
+                    .frame(width: 18, height: 18)
+            }
+            .font(.system(size: 13, design: .monospaced))
+        }
+        .onAppear { typed = hex.uppercased() }
+        .onChange(of: hex) { _, new in
+            if new.uppercased() != typed { typed = new.uppercased() }
+        }
+        .onChange(of: typed) { _, new in
+            let digits = String(new.uppercased().filter { $0.isASCII && $0.isHexDigit }.prefix(6))
+            if digits != new { typed = digits }
+            if digits.count == 6 { hex = digits }
+        }
+        .onChange(of: typing) { _, now in
+            if !now { typed = hex.uppercased() }
+        }
     }
 }
 

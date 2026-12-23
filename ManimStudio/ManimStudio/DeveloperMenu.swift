@@ -162,6 +162,10 @@ final class StorageScanner: ObservableObject {
     func size(_ bucket: StorageBucket) -> Int64? { sizes[bucket.rawValue] }
 
     func clear(_ bucket: StorageBucket) {
+        if bucket == .renders {
+            RenderLibraryStore.shared.deleteAll { [weak self] in self?.scan() }
+            return
+        }
         let logURL = CrashLogger.shared.fileURL
         Task { [weak self] in
             await Self.wipe(bucket, logURL: logURL)
@@ -213,7 +217,7 @@ final class StorageScanner: ObservableObject {
         case .temp:    emptyContents(of: URL(fileURLWithPath: NSTemporaryDirectory()))
         case .pycache: pycacheDirs().forEach { try? fm.removeItem(at: $0) }
         case .logs:    if let url = logURL { try? Data().write(to: url) }
-        case .renders: emptyContents(of: rendersDir)
+        case .renders: break    // RenderLibraryStore, which knows of a render in progress
         }
     }
 
@@ -399,7 +403,7 @@ struct DeveloperMenuView: View {
     /// lockSection for why the order matters.
     @Environment(\.dismiss) private var dismiss
     @StateObject private var info = SystemInfoModel()
-    @StateObject private var ram = RAMSampler()
+    @ObservedObject private var ram = RAMSampler.shared
     @StateObject private var storage = StorageScanner()
     @StateObject private var net = NetworkStackProbe()
 

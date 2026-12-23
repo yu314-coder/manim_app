@@ -6,7 +6,7 @@
 // RegularPolygon / Triangle — instead of a raw traced point dump. Shapes
 // that aren't recognised fall back to a simplified Polygon (closed) or a
 // smooth VMobject (open). The snippet is posted to the editor via the
-// .editorInsertCode notification (observed in EditorPane → monaco.insertCode).
+// .editorInsertCode notification (observed in WorkspaceView).
 //
 // FULLY OFFLINE: recognition is pure Swift geometry (least-squares circle
 // fit, Ramer–Douglas–Peucker corner simplification, angle/side analysis) —
@@ -363,9 +363,10 @@ enum ManimCodeGenerator {
         }
     }
 
-    static func generate(from drawing: PKDrawing, canvasSize: CGSize) -> String {
+    /// nil when there is no shape in it (a few dots, say).
+    static func generate(from drawing: PKDrawing, canvasSize: CGSize) -> String? {
         let shapes = process(drawing, canvasSize: canvasSize)
-        guard !shapes.isEmpty else { return "# Sketch produced no usable strokes.\n" }
+        guard !shapes.isEmpty else { return nil }
         var lines = ["# --- Sketch import (\(shapes.count) shape\(shapes.count == 1 ? "" : "s")) ---"]
         var names: [String] = []
         for (i, s) in shapes.enumerated() {
@@ -373,7 +374,9 @@ enum ManimCodeGenerator {
             names.append(name)
             lines += emit(s, name: name)
         }
-        lines.append("self.add(\(names.joined(separator: ", ")))")
+        // An animation, so that they show wherever this goes in construct():
+        // manim makes no frames for a bare self.add() at the end.
+        lines.append("self.play(\(names.map { "Create(\($0))" }.joined(separator: ", ")))")
         return lines.joined(separator: "\n") + "\n"
     }
 }
@@ -442,16 +445,14 @@ struct SketchSheetView: View {
     @State private var canvas = PKCanvasView()
     @State private var canvasSize: CGSize = .zero
     @State private var hasStrokes = false
+    @State private var nothingFound = false
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                GeometryReader { geo in
-                    SketchCanvasView(canvas: $canvas, hasStrokes: $hasStrokes)
-                        .background(Theme.bgPrimary)
-                        .onAppear { canvasSize = geo.size }
-                        .onChange(of: geo.size) { _, newSize in canvasSize = newSize }
-                }
+                SketchCanvasView(canvas: $canvas, hasStrokes: $hasStrokes)
+                    .background(Theme.bgPrimary)
+                    .onGeometryChange(for: CGSize.self) { $0.size } action: { canvasSize = $0 }
                 Text("Draw a shape — circles, lines, rectangles, triangles and polygons are recognised. Everything runs on-device.")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.textDim)
@@ -473,13 +474,21 @@ struct SketchSheetView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Convert & Insert") {
                         let size = canvasSize == .zero ? canvas.bounds.size : canvasSize
-                        let code = ManimCodeGenerator.generate(from: canvas.drawing, canvasSize: size)
+                        guard let code = ManimCodeGenerator.generate(from: canvas.drawing, canvasSize: size) else {
+                            nothingFound = true
+                            return
+                        }
                         NotificationCenter.default.post(
                             name: .editorInsertCode, object: nil, userInfo: ["code": code])
                         dismiss()
                     }
                     .disabled(!hasStrokes)
                 }
+            }
+            .alert("No shapes found", isPresented: $nothingFound) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("Draw something larger than a dot: a line, a circle, a rectangle or any curve.")
             }
         }
         .preferredColorScheme(.dark)

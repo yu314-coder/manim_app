@@ -9,7 +9,7 @@
 import SwiftUI
 
 struct PaletteCommand: Identifiable {
-    let id = UUID()
+    var id: String { title }
     let title: String
     let group: String
     let icon: String
@@ -62,7 +62,7 @@ struct CommandPaletteView: View {
             .init(title: "Settings",          group: "App", icon: "gearshape",            shortcut: nil) { Self.post(.menuHelpOpenSettings) },
             .init(title: "Help",              group: "App", icon: "questionmark.circle",  shortcut: "⌘?") { Self.post(.menuHelpOpenHelp) },
             .init(title: "Keyboard shortcuts", group: "App", icon: "keyboard",            shortcut: "⇧⌘K") { Self.post(.menuHelpShortcuts) },
-            .init(title: "Open log file",     group: "App", icon: "doc.text.magnifyingglass", shortcut: nil) { Self.post(.menuHelpOpenLog) },
+            .init(title: "Show log",          group: "App", icon: "doc.text.magnifyingglass", shortcut: nil) { Self.post(.menuHelpOpenLog) },
         ]
         return c
     }
@@ -99,8 +99,8 @@ struct CommandPaletteView: View {
         .onAppear { selection = 0; searchFocused = true }
         .onChange(of: query) { _, _ in selection = 0 }
         // Arrow / Esc handling — Return is handled by the field's onSubmit.
-        .onKeyPress(.downArrow) { move(1);  return .handled }
-        .onKeyPress(.upArrow)   { move(-1); return .handled }
+        .onKeyPress(.downArrow, phases: [.down, .repeat]) { _ in move(1);  return .handled }
+        .onKeyPress(.upArrow, phases: [.down, .repeat])   { _ in move(-1); return .handled }
         .onKeyPress(.escape)    { isPresented = false; return .handled }
     }
 
@@ -132,8 +132,9 @@ struct CommandPaletteView: View {
                 LazyVStack(spacing: 2) {
                     ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, cmd in
                         row(cmd, active: idx == selection)
-                            .id(idx)
                             .onTapGesture { run(cmd) }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(.isButton)
                     }
                     if filtered.isEmpty {
                         Text("No matching command")
@@ -147,7 +148,8 @@ struct CommandPaletteView: View {
             }
             .frame(maxHeight: 360)
             .onChange(of: selection) { _, s in
-                withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(s, anchor: .center) }
+                guard filtered.indices.contains(s) else { return }
+                withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(filtered[s].id, anchor: .center) }
             }
         }
     }
@@ -170,7 +172,9 @@ struct CommandPaletteView: View {
             Spacer()
             if let s = cmd.shortcut {
                 Text(s)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    // Not monospaced: ⌘ and its like are wider than a cell
+                    // there and ran into each other.
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(active ? .white.opacity(0.9) : Theme.textDim)
             }
         }

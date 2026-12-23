@@ -334,121 +334,6 @@ import CryptoKit
         String(format: "%.3f", v)
     }
 
-    // MARK: - CoreText Plain Text Rendering
-
-    /// Render plain text to SVG using CoreText (perfect unicode support + font fallback).
-    /// This handles ALL unicode characters — math symbols, CJK, emoji, etc.
-    /// Used by manimpango as a replacement for Cairo text rendering on iOS.
-    func renderTextToSVG(text: String, fontName: String, fontSize: CGFloat, svgPath: String,
-                         colorHex: String = "#FFFFFF", bold: Bool = false, italic: Bool = false) -> Bool {
-        guard !text.isEmpty else { return false }
-
-        // Create font with traits
-        var traits: CTFontSymbolicTraits = []
-        if bold { traits.insert(.boldTrait) }
-        if italic { traits.insert(.italicTrait) }
-
-        var font: CTFont
-        if fontName.isEmpty || fontName == "sans-serif" {
-            // Use system font — best unicode coverage + automatic font cascade
-            font = CTFontCreateUIFontForLanguage(.system, fontSize, nil)!
-        } else {
-            font = CTFontCreateWithName(fontName as CFString, fontSize, nil)
-        }
-
-        // Apply bold/italic traits
-        if !traits.isEmpty, let modified = CTFontCreateCopyWithSymbolicTraits(font, fontSize, nil, traits, [.boldTrait, .italicTrait]) {
-            font = modified
-        }
-
-        // Parse color
-        let r: CGFloat, g: CGFloat, b: CGFloat
-        if colorHex.count >= 7 && colorHex.hasPrefix("#") {
-            let hex = colorHex.dropFirst()
-            r = CGFloat(UInt8(hex.prefix(2), radix: 16) ?? 255) / 255.0
-            g = CGFloat(UInt8(hex.dropFirst(2).prefix(2), radix: 16) ?? 255) / 255.0
-            b = CGFloat(UInt8(hex.dropFirst(4).prefix(2), radix: 16) ?? 255) / 255.0
-        } else {
-            r = 1; g = 1; b = 1
-        }
-        let color = UIColor(red: r, green: g, blue: b, alpha: 1.0)
-
-        // Create attributed string
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color
-        ]
-        let attrStr = NSAttributedString(string: text, attributes: attrs)
-
-        // Create CTLine for layout
-        let line = CTLineCreateWithAttributedString(attrStr)
-
-        // Measure
-        var ascent: CGFloat = 0
-        var descent: CGFloat = 0
-        var leading: CGFloat = 0
-        let lineWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-
-        let pad: CGFloat = 1.0
-        let svgW = lineWidth + pad * 2
-        let svgH = ascent + descent + pad * 2
-
-        // Extract glyph paths from each run
-        var svgPaths = ""
-        let runs = CTLineGetGlyphRuns(line) as! [CTRun]
-        for run in runs {
-            let runFont = (CTRunGetAttributes(run) as Dictionary)[kCTFontAttributeName] as! CTFont
-            let glyphCount = CTRunGetGlyphCount(run)
-            var glyphs = [CGGlyph](repeating: 0, count: glyphCount)
-            var positions = [CGPoint](repeating: .zero, count: glyphCount)
-            CTRunGetGlyphs(run, CFRangeMake(0, glyphCount), &glyphs)
-            CTRunGetPositions(run, CFRangeMake(0, glyphCount), &positions)
-
-            for i in 0..<glyphCount {
-                // CoreText positions: x is horizontal, y is baseline-relative
-                // We place baseline at y = pad + descent in CoreText coords
-                let gx = pad + positions[i].x
-                let gy = pad + descent + positions[i].y
-
-                if let cgPath = CTFontCreatePathForGlyph(runFont, glyphs[i], nil) {
-                    let svgD = cgPathToSVGData(cgPath, translateX: gx, translateY: gy, svgHeight: svgH)
-                    if !svgD.isEmpty {
-                        svgPaths += "<path d=\"\(svgD)\" fill=\"white\"/>\n"
-                    }
-                } else {
-                    // Bounding box fallback for glyphs without outlines (minus, rules, etc.)
-                    var glyph = glyphs[i]
-                    var boundingRect = CGRect.zero
-                    CTFontGetBoundingRectsForGlyphs(runFont, .default, &glyph, &boundingRect, 1)
-                    if boundingRect.width > 0.01 && boundingRect.height > 0.01 {
-                        let rx = gx + boundingRect.origin.x
-                        let ry = gy + boundingRect.origin.y
-                        let rw = boundingRect.width
-                        let rh = boundingRect.height
-                        let svgY = svgH - (ry + rh)
-                        svgPaths += "<rect x=\"\(fmt(rx))\" y=\"\(fmt(svgY))\" width=\"\(fmt(rw))\" height=\"\(fmt(rh))\" fill=\"white\"/>\n"
-                    }
-                }
-            }
-        }
-
-        if svgPaths.isEmpty { return false }
-
-        let svg = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <svg xmlns="http://www.w3.org/2000/svg" width="\(svgW)" height="\(svgH)" viewBox="0 0 \(svgW) \(svgH)">
-        \(svgPaths)
-        </svg>
-        """
-
-        do {
-            try svg.write(toFile: svgPath, atomically: true, encoding: .utf8)
-            return true
-        } catch {
-            return false
-        }
-    }
-
     // MARK: - Signal File Watcher (Python→Swift IPC)
 
     private var signalTimer: Timer?
@@ -470,7 +355,6 @@ import CryptoKit
                     .map(Set.init) ?? Set<String>()
                 guard !present.isEmpty else { return }
                 if present.contains("compile_request.txt") { self.checkForCompileRequest() }
-                if present.contains("text_request.txt") { self.checkForTextRequest() }
                 if present.contains("compile_doc_request.txt") { self.checkForDocCompileRequest() }
                 if present.contains("compile_math_request.txt") { self.checkForMathCompileRequest() }
                 if present.contains("preview_request.txt") { self.checkForPreviewRequest() }
@@ -940,64 +824,6 @@ import CryptoKit
             </svg>
             """
             try? errSvg.write(toFile: svgPath, atomically: true, encoding: .utf8)
-        }
-    }
-
-    // MARK: Plain text signal handler
-
-    /// Signal file format for text rendering:
-    /// Line 1: TEXT (literal marker)
-    /// Line 2: SVG output path
-    /// Line 3: font name (or empty for system font)
-    /// Line 4: font size (number)
-    /// Line 5: color hex (#FFFFFF)
-    /// Line 6: style flags (bold,italic or empty)
-    /// Line 7+: the actual text content (may span multiple lines)
-    private func checkForTextRequest() {
-        let signalDir = NSTemporaryDirectory().appending("latex_signals/")
-        let signalFile = signalDir.appending("text_request.txt")
-
-        guard FileManager.default.fileExists(atPath: signalFile),
-              let content = try? String(contentsOfFile: signalFile, encoding: .utf8) else {
-            return
-        }
-
-        try? FileManager.default.removeItem(atPath: signalFile)
-
-        let lines = content.components(separatedBy: "\n")
-        guard lines.count >= 7, lines[0].trimmingCharacters(in: .whitespacesAndNewlines) == "TEXT" else { return }
-
-        let svgPath = lines[1].trimmingCharacters(in: .whitespacesAndNewlines)
-        let fontName = lines[2].trimmingCharacters(in: .whitespacesAndNewlines)
-        let fontSize = CGFloat(Double(lines[3].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 12.0)
-        let colorHex = lines[4].trimmingCharacters(in: .whitespacesAndNewlines)
-        let styleFlags = lines[5].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        // Text content is everything from line 6 onwards (may contain newlines)
-        let textContent = lines[6...].joined(separator: "\n")
-
-        guard !svgPath.isEmpty, !textContent.isEmpty else { return }
-
-        let bold = styleFlags.contains("bold")
-        let italic = styleFlags.contains("italic")
-
-        let success = renderTextToSVG(text: textContent, fontName: fontName, fontSize: fontSize,
-                                       svgPath: svgPath, colorHex: colorHex, bold: bold, italic: italic)
-
-        if !success {
-            // Write minimal fallback
-            let esc = textContent
-                .replacingOccurrences(of: "&", with: "&amp;")
-                .replacingOccurrences(of: "<", with: "&lt;")
-                .replacingOccurrences(of: ">", with: "&gt;")
-            let w = max(Double(textContent.count) * Double(fontSize) * 0.6, 20)
-            let h = Double(fontSize) * 1.5
-            let fallback = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <svg xmlns="http://www.w3.org/2000/svg" width="\(w)" height="\(h)" viewBox="0 0 \(w) \(h)">
-            <text x="0" y="\(fontSize)" font-size="\(fontSize)" fill="white">\(esc.prefix(80))</text>
-            </svg>
-            """
-            try? fallback.write(toFile: svgPath, atomically: true, encoding: .utf8)
         }
     }
 }

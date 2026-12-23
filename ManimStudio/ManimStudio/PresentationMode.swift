@@ -20,6 +20,8 @@ import UIKit
 final class PresentationPlayerModel: ObservableObject {
     let player = AVPlayer()
     @Published private(set) var isPlaying = false
+    /// This device can't play the video, most likely because of its size.
+    @Published private(set) var cannotPlay = false
 
     private var loopObserver: NSObjectProtocol?
     private var rateObserver: NSKeyValueObservation?
@@ -44,6 +46,7 @@ final class PresentationPlayerModel: ObservableObject {
         guard url != currentURL else { play(); return }
         currentURL = url
         didRetry = false
+        cannotPlay = false
         install(url)
     }
 
@@ -65,13 +68,19 @@ final class PresentationPlayerModel: ObservableObject {
         // still-writing file → the item fails. Retry once after it finishes.
         statusObserver?.invalidate()
         statusObserver = item.observe(\.status, options: [.new]) { [weak self] it, _ in
-            guard let self else { return }
-            if it.status == .readyToPlay {
-                self.didRetry = false
-            } else if it.status == .failed, !self.didRetry, let u = self.currentURL {
-                self.didRetry = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-                    self?.install(u)
+            let status = it.status
+            DispatchQueue.main.async {
+                guard let self, self.player.currentItem === item else { return }
+                if status == .readyToPlay {
+                    self.didRetry = false
+                } else if status == .failed, self.didRetry {
+                    self.cannotPlay = true
+                } else if status == .failed, let u = self.currentURL {
+                    self.didRetry = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                        guard let self, self.currentURL == u else { return }
+                        self.install(u)
+                    }
                 }
             }
         }
@@ -159,6 +168,15 @@ struct PresentationCoverView: View {
                 emptyState
             }
 
+            if model.cannotPlay {
+                Text("This device can't play this video, most likely because of its size.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .multilineTextAlignment(.center)
+                    .padding(32)
+                    .allowsHitTesting(false)
+            }
+
             overlayChrome
         }
         .statusBarHidden(true)
@@ -211,8 +229,8 @@ struct PresentationCoverView: View {
                     .foregroundStyle(Theme.accentPrimary.opacity(0.9))
             }
             HStack(spacing: 28) {
-                bigControl(model.isPlaying ? "pause.fill" : "play.fill") { model.togglePlay() }
-                bigControl("gobackward") { model.restart() }
+                playButton
+                bigControl("gobackward", "From the start") { model.restart() }
             }
             .padding(.top, 8)
         }
@@ -279,6 +297,8 @@ struct PresentationCoverView: View {
                         .foregroundStyle(.white, .black.opacity(0.55))
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Close")
             }
             .padding(16)
             .opacity(controlsVisible ? 1 : 0)
@@ -287,8 +307,8 @@ struct PresentationCoverView: View {
 
             if !external.isConnected && current != nil {
                 HStack(spacing: 28) {
-                    bigControl(model.isPlaying ? "pause.fill" : "play.fill") { model.togglePlay() }
-                    bigControl("gobackward") { model.restart() }
+                    playButton
+                    bigControl("gobackward", "From the start") { model.restart() }
                 }
                 .padding(.bottom, libraryVisible ? 16 : 40)
                 .opacity(controlsVisible ? 1 : 0)
@@ -354,15 +374,18 @@ struct PresentationCoverView: View {
         return Button { pick(item.url) } label: {
             VStack(alignment: .leading, spacing: 5) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07))
-                    if let img = thumbs.image(for: item.url) {
-                        Image(uiImage: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                    } else {
-                        Image(systemName: "film")
-                            .font(.system(size: 18))
-                            .foregroundStyle(.white.opacity(0.3))
+                    // The picture as an overlay: an upright one is taller than
+                    // the cell and would push the badges out of it.
+                    RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)).overlay {
+                        if let img = thumbs.image(for: item.url) {
+                            Image(uiImage: img)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                        } else {
+                            Image(systemName: "film")
+                                .font(.system(size: 18))
+                                .foregroundStyle(.white.opacity(0.3))
+                        }
                     }
                     VStack {
                         // Quality rung in the top-right, so the strip is
@@ -451,8 +474,13 @@ struct PresentationCoverView: View {
         if libraryVisible { toggleLibrary() } else { flashControls() }
     }
 
-    @ViewBuilder
-    private func bigControl(_ icon: String, action: @escaping () -> Void) -> some View {
+    private var playButton: some View {
+        bigControl(model.isPlaying ? "pause.fill" : "play.fill", model.isPlaying ? "Pause" : "Play") {
+            model.togglePlay()
+        }
+    }
+
+    private func bigControl(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 26, weight: .semibold))
@@ -461,6 +489,7 @@ struct PresentationCoverView: View {
                 .background(Circle().fill(Color.white.opacity(0.14)))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     private func flashControls() {

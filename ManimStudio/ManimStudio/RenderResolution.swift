@@ -29,18 +29,29 @@ enum RenderResolution {
         case "4K":    return (3840, 2160)
         case "8K":    return (7680, 4320)
         // 16:9 multiples of the 4K base (3840x2160): 3x and 3.5x. Even on
-        // both axes, so nothing is rounded away. Past 8K no Apple media
-        // engine encodes in hardware, so these fall to software mpeg4 —
-        // the encoder note says so before the render starts.
+        // both axes, so nothing is rounded away. Past 8K it depends on the
+        // device whether its hardware encodes them; the encoder note in
+        // Controls says so before the render starts.
         case "12K":   return (11520, 6480)
         case "14K":   return (13440, 7560)
         case "Custom":
-            let d = UserDefaults.standard
-            let w = d.integer(forKey: "manim_custom_width")
-            let h = d.integer(forKey: "manim_custom_height")
-            return (w > 0 ? w : 1080, h > 0 ? h : 1920)
+            // 1080 × 1920 is what the fields show until they are changed.
+            // Even, as the video needs it. No upper limit here: whether a
+            // size can be rendered is for the device to say.
+            func side(_ key: String, _ usual: Int) -> Int {
+                let pixels = max(UserDefaults.standard.object(forKey: key) as? Int ?? usual, 16)
+                return pixels - pixels % 2
+            }
+            return (side("manim_custom_width", 1080), side("manim_custom_height", 1920))
         default:      return (1920, 1080)
         }
+    }
+
+    /// The size Controls asks for: Quick Preview's or Final Render's.
+    static func pixelSize(preview: Bool) -> (w: Int, h: Int) {
+        let d = UserDefaults.standard
+        return pixelSize(forQuality: preview ? d.string(forKey: "manim_preview_quality") ?? "480p"
+                                             : d.string(forKey: "manim_final_quality") ?? "1080p")
     }
 
     /// Rungs that have been retired, mapped to what a stored selection

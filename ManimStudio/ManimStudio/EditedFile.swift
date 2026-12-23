@@ -11,7 +11,7 @@ import Foundation
 import SwiftUI
 
 extension Notification.Name {
-    /// Posted when a file opens in the editor, so the phone layout can
+    /// Posted when other code opens in the editor, so the phone layout can
     /// switch to its Editor pane.
     static let editorShowsFile = Notification.Name("editor.showsFile")
 }
@@ -40,6 +40,11 @@ final class EditedFile: ObservableObject {
             // The file went away while the app was closed: back to the scene.
             restoreScene()
         }
+    }
+
+    /// The scene code put aside while a file is open.
+    var scene: String? {
+        url == nil ? nil : UserDefaults.standard.string(forKey: Self.stashKey)
     }
 
     /// The name shown in the editor: the folder it's in and its own name.
@@ -83,6 +88,7 @@ final class EditedFile: ObservableObject {
         guard url != nil else { return }
         flush()
         restoreScene()
+        NotificationCenter.default.post(name: .editorShowsFile, object: nil)
     }
 
     /// Other code is about to replace the editor's text (Gallery, New,

@@ -1,26 +1,24 @@
 // EditorPane.swift — code editor panel hosting Monaco in WKWebView.
+import PhotosUI
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct EditorPane: View {
     @ObservedObject private var theme = ThemeManager.shared   // accent → live retint
     @Binding var source: String
+    @Binding var renderError: RenderError?
+    /// Shows the render log, where it isn't in view (a phone).
+    var onShowLog: (() -> Void)?
     /// Monaco's 13 until the menu picks another; kept between launches.
     @AppStorage("editor_font_size") private var fontSize: Double = 13
     @State private var monaco = MonacoController()
 
     @State private var showStructure = false
-    @State private var showShortcuts = false
-    @State private var showOpenPicker = false
-    @State private var showImagePicker = false
-    @State private var openedFilename: String? = nil
+    @State private var showFilePicker = false
+    @State private var showPhotoPicker = false
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var pictureProblem: String?
     @ObservedObject private var editedFile = EditedFile.shared
-
-    /// Detected Scene class names parsed from the current source code.
-    /// Re-parsed each render via SceneDetector — used by the structure popover.
-    private var detectedScenes: [String] {
-        SceneDetector.detect(in: source)
-    }
+    @ObservedObject private var sceneFile = SceneFile.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -31,7 +29,7 @@ struct EditorPane: View {
                 // The title gives way first in a narrow column (the iPhone
                 // Duo opened flat): gone rather than "C…r".
                 ViewThatFits(in: .horizontal) {
-                    Text(editedFile.url != nil ? editedFile.displayName : (openedFilename ?? "Code Editor"))
+                    Text(editedFile.url != nil ? editedFile.displayName : sceneFile.title(for: source) ?? "Code Editor")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
@@ -39,42 +37,42 @@ struct EditorPane: View {
                 }
                 Spacer()
 
-                // Open — load a .py file from Files / iCloud / another app.
-                // Replaces the buffer; the title bar updates to show the
-                // filename so the user knows which file is loaded.
+                // Open — a .py file from Files, iCloud or another app
+                // (SceneFileActions). The title shows the file's name.
                 toolBtn("folder", "Open file") {
-                    showOpenPicker = true
+                    NotificationCenter.default.post(name: .menuFileOpen, object: nil)
                 }
 
-                // Insert image — copies a picked image into Assets/
-                // and inserts an `ImageMobject(...)` snippet at the
-                // cursor pointing at the bundled-in path.
-                toolBtn("photo.badge.plus", "Insert image as ImageMobject") {
-                    showImagePicker = true
+                // Copies a picture to Assets and adds the code that shows it.
+                Menu {
+                    Button { showPhotoPicker = true } label: {
+                        Label("Photo Library…", systemImage: "photo.on.rectangle")
+                    }
+                    Button { showFilePicker = true } label: { Label("Files…", systemImage: "folder") }
+                } label: {
+                    toolIcon("photo.badge.plus")
                 }
+                .buttonStyle(.plain)
+                .help("Insert a picture")
+                .accessibilityLabel("Insert a picture")
 
                 // Search — opens Monaco's built-in find widget.
                 toolBtn("magnifyingglass", "Find (⌘F)") {
                     monaco.showFind()
                 }
 
-                // Structure — popover lists detected Scene classes; tapping
-                // doesn't navigate yet (no line offsets emitted) but shows
-                // the user the outline of their file.
+                // The scenes in the code; tapping one goes to its line.
                 toolBtn("list.bullet.indent", "Scene Outline") {
                     showStructure.toggle()
                 }
                 .popover(isPresented: $showStructure, arrowEdge: .top) {
                     structurePopover
+                        .presentationCompactAdaptation(.popover)
                 }
 
-                // Shortcut map — sheet with the keyboard shortcuts the
-                // editor + app expose.
-                toolBtn("keyboard", "Shortcut Map") {
-                    showShortcuts.toggle()
-                }
-                .sheet(isPresented: $showShortcuts) {
-                    ShortcutSheet()
+                // The list in Help.
+                toolBtn("keyboard", "Keyboard shortcuts (⇧⌘K)") {
+                    NotificationCenter.default.post(name: .menuHelpShortcuts, object: nil)
                 }
 
                 Menu {
@@ -95,7 +93,7 @@ struct EditorPane: View {
             .background(Theme.bgSecondary)
             .overlay(Rectangle().fill(Theme.borderSubtle).frame(height: 1), alignment: .bottom)
 
-            // A file the terminal opened (cmd edit, pkg edit): saved as you
+            // A file the terminal opened (cmd edit): saved as you
             // type; Done brings the scene back.
             if editedFile.url != nil {
                 HStack(spacing: 8) {
@@ -117,6 +115,8 @@ struct EditorPane: View {
                 .overlay(Rectangle().fill(Theme.borderSubtle).frame(height: 1), alignment: .bottom)
             }
 
+            if let renderError { errorBar(renderError) }
+
             // Editor body — Monaco in WKWebView.
             ZStack {
                 MonacoEditor(text: $source, fontSize: CGFloat(fontSize), controller: monaco)
@@ -133,51 +133,22 @@ struct EditorPane: View {
         }
         .background(Theme.bgPrimary)
         .background(
-            DocumentPicker(
-                isPresented: $showOpenPicker,
-                contentTypes: [.pythonScript, .plainText, .sourceCode, .text],
-                allowsMultiple: false
-            ) { urls in
-                guard let url = urls.first else { return }
-                let scope = url.startAccessingSecurityScopedResource()
-                defer { if scope { url.stopAccessingSecurityScopedResource() } }
-                if let text = try? String(contentsOf: url, encoding: .utf8) {
-                    EditedFile.shared.release()
-                    source = text
-                    openedFilename = url.lastPathComponent
-                }
+            DocumentPicker(isPresented: $showFilePicker, contentTypes: [.image], allowsMultiple: false) { urls in
+                if let url = urls.first { insertPicture(url) }
             }
         )
-        .background(
-            DocumentPicker(
-                isPresented: $showImagePicker,
-                contentTypes: [.image],
-                allowsMultiple: false
-            ) { urls in
-                guard let src = urls.first else { return }
-                let scope = src.startAccessingSecurityScopedResource()
-                defer { if scope { src.stopAccessingSecurityScopedResource() } }
-                let assets = AssetsView.assetsRoot()
-                var dst = assets.appendingPathComponent(src.lastPathComponent)
-                // Avoid overwrites — append (2) / (3) etc. if needed.
-                var n = 2
-                while FileManager.default.fileExists(atPath: dst.path) {
-                    let stem = (src.lastPathComponent as NSString).deletingPathExtension
-                    let ext  = (src.lastPathComponent as NSString).pathExtension
-                    dst = assets.appendingPathComponent("\(stem) (\(n)).\(ext)")
-                    n += 1
-                }
-                _ = try? FileManager.default.copyItem(at: src, to: dst)
-                let varname = (dst.deletingPathExtension().lastPathComponent
-                                .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                                .joined(separator: "_"))
-                    .lowercased()
-                let escaped = dst.path.replacingOccurrences(of: "\\", with: "\\\\")
-                                     .replacingOccurrences(of: "\"", with: "\\\"")
-                let snippet = "\(varname.isEmpty ? "img" : varname) = ImageMobject(\"\(escaped)\").scale(2)\n"
-                monaco.insertCode(snippet)
-            }
-        )
+        .photosPicker(isPresented: $showPhotoPicker, selection: $pickedPhoto, matching: .images)
+        .onChange(of: pickedPhoto) { _, photo in
+            guard let photo else { return }
+            pickedPhoto = nil
+            insertPhoto(photo)
+        }
+        .alert("The picture couldn't be added", isPresented: Binding(get: { pictureProblem != nil },
+                                                                     set: { if !$0 { pictureProblem = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(pictureProblem ?? "")
+        }
         // Menu-bar (Magic Keyboard) editor actions — these forward to
         // Monaco's built-in command IDs via the controller's runAction.
         .onReceive(NotificationCenter.default.publisher(for: .menuEditFind))
@@ -196,119 +167,145 @@ struct EditorPane: View {
             { _ in monaco.runAction("editor.action.moveLinesDownAction") }
         .onReceive(NotificationCenter.default.publisher(for: .menuEditDuplicate))
             { _ in monaco.runAction("editor.action.copyLinesDownAction") }
+        // Only spacing: blank lines, trailing spaces, tabs. Monaco has no
+        // formatter for Python, and black isn't bundled.
         .onReceive(NotificationCenter.default.publisher(for: .menuEditFormat))
-            { _ in
-                // Pure-Swift formatter — Monaco doesn't have a Python
-                // formatter provider registered (we don't bundle black
-                // / ruff). PythonFormatter does whitespace + trailing
-                // newline cleanup safely without touching code shape.
-                source = PythonFormatter.format(source)
-            }
+            { _ in monaco.reformat(PythonFormatter.format) }
         .onReceive(NotificationCenter.default.publisher(for: .menuEditTriggerSuggest))
             { _ in monaco.runAction("editor.action.triggerSuggest") }
-        // Render-error gutter markers — populated from a parsed
-        // Python traceback in ContentView.logStream_done.
-        .onReceive(NotificationCenter.default.publisher(for: .editorSetMarkers)) { note in
-            if let markers = note.userInfo?["markers"] as? [MonacoEditorView.EditorMarker] {
-                monaco.setMarkers(markers)
+    }
+
+    /// What the last render ended in. Tapping it goes to the line.
+    private func errorBar(_ error: RenderError) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                if let line = error.line { monaco.goToLine(line) }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11)).foregroundStyle(Theme.error)
+                    Text((error.line.map { "Line \($0): " } ?? "") + error.message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(error.line == nil ? "" : "Go to the line")
+            if let onShowLog {
+                Button("Log", action: onShowLog)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.accentPrimary)
+                    .buttonStyle(.borderless)
+            }
+            Button { renderError = nil } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background(Theme.error.opacity(0.14))
+        .overlay(Rectangle().fill(Theme.borderSubtle).frame(height: 1), alignment: .bottom)
+    }
+
+    // MARK: pictures
+
+    private func insertPicture(_ file: URL) {
+        Task {
+            do {
+                let code = try await Task.detached { try AssetImport.code(using: file) }.value
+                NotificationCenter.default.post(name: .editorInsertCode, object: nil, userInfo: ["code": code])
+            } catch {
+                pictureProblem = error.localizedDescription
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .editorClearMarkers))
-            { _ in monaco.setMarkers([]) }
-        // Apple Pencil sketch → Manim code, generated in the Sketch sheet
-        // (HeaderView) and inserted at the editor cursor here, reusing the
-        // same monaco.insertCode path as the image picker.
-        .onReceive(NotificationCenter.default.publisher(for: .editorInsertCode)) { note in
-            if let code = note.userInfo?["code"] as? String {
-                monaco.insertCode(code)
+    }
+
+    private func insertPhoto(_ photo: PhotosPickerItem) {
+        Task {
+            do {
+                guard let data = try await photo.loadTransferable(type: Data.self) else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                // Photos doesn't tell its name.
+                let ext = photo.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let file = folder.appendingPathComponent("photo.\(ext)")
+                try data.write(to: file)
+                insertPicture(file)
+            } catch {
+                pictureProblem = error.localizedDescription
             }
         }
     }
 
     @ViewBuilder
     private func toolBtn(_ icon: String, _ tooltip: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.textSecondary)
-                .frame(width: 26, height: 26)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.bgTertiary))
-        }
-        .buttonStyle(.plain)
-        .help(tooltip)
+        Button(action: action) { toolIcon(icon) }
+            .buttonStyle(.plain)
+            .help(tooltip)
+            .accessibilityLabel(tooltip)
+    }
+
+    private func toolIcon(_ icon: String) -> some View {
+        Image(systemName: icon)
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.textSecondary)
+            .frame(width: 26, height: 26)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Theme.bgTertiary))
     }
 
     @ViewBuilder
     private var structurePopover: some View {
+        let scenes = SceneDetector.scenes(in: source)
         VStack(alignment: .leading, spacing: 6) {
             Text("Scene Outline")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
-            if detectedScenes.isEmpty {
-                Text("No Scene classes detected.\nDefine `class MyScene(Scene)` to populate.")
+            if scenes.isEmpty {
+                Text("No scenes yet.\nWrite a `class MyScene(Scene):` with a `construct(self)`.")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.textSecondary)
             } else {
-                ForEach(detectedScenes, id: \.self) { name in
-                    HStack(spacing: 6) {
-                        Image(systemName: "rectangle.stack").font(.system(size: 10))
-                            .foregroundStyle(Theme.accentPrimary)
-                        Text(name).font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(Theme.textPrimary)
-                    }
+                ViewThatFits(in: .vertical) {
+                    outline(scenes)
+                    ScrollView { outline(scenes) }
                 }
             }
         }
         .padding(14)
-        .frame(minWidth: 240)
+        .frame(minWidth: 240, maxHeight: 420, alignment: .leading)
     }
-}
 
-/// Modal sheet showing keyboard shortcuts for the editor + app.
-private struct ShortcutSheet: View {
-    @Environment(\.dismiss) private var dismiss
-
-    private let groups: [(String, [(String, String)])] = [
-        ("Editor", [
-            ("⌘ F", "Find"),
-            ("⌘ ⌥ F", "Find & Replace"),
-            ("⌘ /", "Toggle line comment"),
-            ("⌘ ]", "Indent"),
-            ("⌘ [", "Outdent"),
-            ("⌥ ↑ / ↓", "Move line up/down"),
-            ("⌘ I", "Trigger completion"),
-        ]),
-        ("App", [
-            ("⌘ R", "Render (full quality)"),
-            ("⇧ ⌘ R", "Preview (low quality)"),
-            ("⌘ .", "Stop render"),
-        ]),
-    ]
-
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(groups, id: \.0) { group in
-                    Section(group.0) {
-                        ForEach(group.1, id: \.0) { row in
-                            HStack {
-                                Text(row.0)
-                                    .font(.system(size: 13, design: .monospaced))
-                                    .frame(width: 110, alignment: .leading)
-                                    .foregroundStyle(Theme.accentPrimary)
-                                Text(row.1)
-                                    .foregroundStyle(Theme.textPrimary)
-                            }
-                        }
+    private func outline(_ scenes: [SceneDetector.Scene]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(scenes) { scene in
+                Button {
+                    showStructure = false
+                    monaco.goToLine(scene.line)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "rectangle.stack").font(.system(size: 10))
+                            .foregroundStyle(Theme.accentPrimary)
+                        Text(scene.name).font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer(minLength: 16)
+                        Text("\(scene.line)").font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(Theme.textDim)
                     }
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
                 }
-            }
-            .navigationTitle("Keyboard Shortcuts")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
+                .buttonStyle(.plain)
             }
         }
     }

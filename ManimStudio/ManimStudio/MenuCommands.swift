@@ -42,8 +42,11 @@ extension Notification.Name {
     /// Editor diagnostic markers (render error gutter).
     static let editorSetMarkers   = Notification.Name("editor.setMarkers")
     static let editorClearMarkers = Notification.Name("editor.clearMarkers")
+    /// A render or preview is over. userInfo: "hasOutput" (there is something
+    /// new to see) and "error", a RenderError, if it failed.
+    static let renderEnded        = Notification.Name("render.ended")
     /// Posted by the Sketch sheet with userInfo["code"]: String — observed
-    /// in EditorPane, forwarded to monaco.insertCode() (cursor insert).
+    /// in WorkspaceView, forwarded to MonacoEditorView.insertCode().
     static let editorInsertCode   = Notification.Name("editor.insertCode")
 
     static let menuHelpShortcuts    = Notification.Name("menu.help.shortcuts")
@@ -109,10 +112,10 @@ struct ManimStudioCommands: Commands {
             Button("Present…")          { post(.menuRenderPresent) }
                 .keyboardShortcut("p", modifiers: [.command, .option])
             Divider()
-            Button("Toggle GPU Encode") { post(.menuRenderGPU) }
+            Button("Toggle GPU Acceleration") { post(.menuRenderGPU) }
                 .keyboardShortcut("g", modifiers: [.command, .option])
             Divider()
-            Button("Delete All Renders") { post(.menuRenderClearOutputs) }
+            Button("Delete All Renders…") { post(.menuRenderClearOutputs) }
         }
 
         // ── View ────────────────────────────────────────────────
@@ -155,7 +158,7 @@ struct ManimStudioCommands: Commands {
             // UIKeyCommand identifier and UB. The menu item still fires
             // the notification; it's just no longer bound to ⌘,.
             Button("Open Settings") { post(.menuHelpOpenSettings) }
-            Button("Open Log File") { post(.menuHelpOpenLog) }
+            Button("Show Log") { post(.menuHelpOpenLog) }
         }
     }
 

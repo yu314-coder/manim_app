@@ -6,170 +6,107 @@
 //   • Strips trailing whitespace on every line.
 //   • Collapses runs of 3+ blank lines to exactly 2.
 //   • Ensures the file ends with exactly one trailing newline.
-//   • Adds a single space after `#` for inline comments that don't
-//     have one (`#foo` → `# foo`), but only when the `#` isn't part
-//     of a string literal (best-effort: skip tokens inside quotes).
+//   • Adds a single space after `#` for comments that don't have one
+//     (`#foo` → `# foo`), never for a `#` inside a string.
 //
 // What it deliberately doesn't do:
 //   • Reflow long lines, reorder imports, change quote style, or
 //     touch indentation depth — anything that requires real parsing
 //     can break working code on iOS where we don't ship `black`.
-//   • Format inside triple-quoted strings — those are detected and
-//     left alone.
+//   • Change anything inside a triple-quoted string, blank lines
+//     included: that is the program's text, not its layout.
 //
 // Round-trips on its own output.
 import Foundation
 
-enum PythonFormatter {
+nonisolated enum PythonFormatter {
     static func format(_ source: String) -> String {
         let normalized = source.replacingOccurrences(of: "\r\n", with: "\n")
-        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
             .map { String($0) }
 
-        var inTripleQuote: Character? = nil  // " or '
+        var result: [String] = []
+        var openString: Character? = nil  // " or ' of the triple quotes a line starts in
+        var blankRun = 0
 
-        for i in lines.indices {
-            var line = lines[i]
-
-            // Detect triple-quote toggles before any rewrite — odd
-            // count of triple quotes flips the state for the rest
-            // of the buffer.
-            let stateBefore = inTripleQuote
-            inTripleQuote = updatedTripleQuoteState(line: line, current: inTripleQuote)
-
-            if stateBefore != nil {
-                // Inside a triple-quoted string for the entirety of
-                // (or part of) this line — leave it untouched.
-                lines[i] = line
+        for original in lines {
+            let startsInString = openString != nil
+            let scanned = scan(Array(original), openString: openString)
+            openString = scanned.openString
+            if startsInString {
+                result.append(original)
+                blankRun = 0
                 continue
             }
 
-            // Leading-tab → 4-space conversion. Only on indentation;
-            // tabs INSIDE a line are too risky to touch.
-            line = expandLeadingTabs(line)
-
-            // Trailing whitespace.
-            while let last = line.last, last == " " || last == "\t" {
-                line.removeLast()
+            // `#foo` → `# foo`; not `#!`, a row of `#`, or the markers
+            // `#:` and `#%%`.
+            var chars = Array(original)
+            if let comment = scanned.comment, comment + 1 < chars.count,
+               ![" ", "\t", "#", "!", ":", "%"].contains(chars[comment + 1]) {
+                chars.insert(" ", at: comment + 1)
+            }
+            // Leading tabs → 4 spaces. Only the indentation; tabs INSIDE
+            // a line are too risky to touch.
+            let indentation = chars.prefix { $0 == " " || $0 == "\t" }
+            var line = indentation.map { $0 == "\t" ? "    " : " " }.joined()
+                + String(chars.dropFirst(indentation.count))
+            // Trailing whitespace, unless a string that opened here goes on.
+            if openString == nil {
+                while let last = line.last, last == " " || last == "\t" { line.removeLast() }
             }
 
-            // Inline comment spacing — `#foo` → `# foo`. Skip if the
-            // `#` is inside a string. We do a tiny tokenizer pass
-            // tracking single/double quotes only.
-            line = normalizeCommentSpace(line)
-
-            lines[i] = line
+            // At most 2 blank lines in a row, none at the top.
+            blankRun = line.isEmpty ? blankRun + 1 : 0
+            if line.isEmpty, blankRun > 2 || result.isEmpty { continue }
+            result.append(line)
         }
-
-        // Collapse 3+ blank lines down to 2.
-        var collapsed: [String] = []
-        var blankRun = 0
-        for line in lines {
-            if line.isEmpty {
-                blankRun += 1
-                if blankRun <= 2 { collapsed.append(line) }
-            } else {
-                blankRun = 0
-                collapsed.append(line)
-            }
+        // Exactly one newline at the end.
+        if openString == nil {
+            while result.last == "" { result.removeLast() }
         }
-        // Strip leading blank lines (trim only at top — bottom is
-        // handled separately so the file ends with one \n).
-        while collapsed.first == "" { collapsed.removeFirst() }
-        // Strip trailing blanks; we'll re-add exactly one.
-        while collapsed.last == "" { collapsed.removeLast() }
+        return result.joined(separator: "\n") + "\n"
+    }
 
-        return collapsed.joined(separator: "\n") + "\n"
+    /// For each line, whether it starts inside a triple-quoted string.
+    static func linesInsideStrings(_ lines: [String]) -> [Bool] {
+        var openString: Character? = nil
+        return lines.map { line in
+            let inside = openString != nil
+            openString = scan(Array(line), openString: openString).openString
+            return inside
+        }
     }
 
     // MARK: helpers
 
-    private static func expandLeadingTabs(_ line: String) -> String {
-        var out = ""
-        var iterator = line.makeIterator()
-        var inLeading = true
-        while let c = iterator.next() {
-            if inLeading && c == "\t" { out.append("    "); continue }
-            if c != " " && c != "\t" { inLeading = false }
-            out.append(c)
-        }
-        return out
-    }
-
-    /// Toggle when a line contains an odd number of triple quotes.
-    /// Returns the state at end-of-line. `current` is the state at
-    /// start-of-line (nil = outside, "/' = inside that quote type).
-    private static func updatedTripleQuoteState(line: String,
-                                                current: Character?) -> Character? {
-        var state = current
-        let chars = Array(line)
+    /// Reads one line that starts inside the triple-quoted string
+    /// `openString` (nil: outside any). Returns the one it ends in, and
+    /// where its comment starts.
+    private static func scan(_ chars: [Character],
+                             openString: Character?) -> (openString: Character?, comment: Int?) {
+        var state = openString
         var i = 0
+        func isTriple(_ quote: Character) -> Bool {
+            i + 2 < chars.count && chars[i] == quote && chars[i + 1] == quote && chars[i + 2] == quote
+        }
         while i < chars.count {
-            // Skip line comments OUTSIDE triple-quotes.
-            if state == nil, chars[i] == "#" { return state }
-            // Possible single-line string start/end (not triple).
-            if state == nil, chars[i] == "\"" || chars[i] == "'" {
-                // Check for triple.
-                if i + 2 < chars.count,
-                   chars[i + 1] == chars[i],
-                   chars[i + 2] == chars[i] {
-                    state = chars[i]
-                    i += 3
-                    continue
-                }
-                // Single-line string — skip past matching quote on this line.
-                let q = chars[i]
+            if let quote = state {
+                if chars[i] == "\\" { i += 2; continue }
+                if isTriple(quote) { state = nil; i += 3 } else { i += 1 }
+            } else if chars[i] == "#" {
+                return (nil, i)
+            } else if chars[i] == "\"" || chars[i] == "'" {
+                let quote = chars[i]
+                if isTriple(quote) { state = quote; i += 3; continue }
+                // A string on one line: skip past its end.
                 i += 1
-                while i < chars.count {
-                    if chars[i] == "\\" { i += 2; continue }
-                    if chars[i] == q { i += 1; break }
-                    i += 1
-                }
-                continue
-            }
-            if let s = state, chars[i] == s,
-               i + 2 < chars.count,
-               chars[i + 1] == s, chars[i + 2] == s {
-                state = nil
-                i += 3
-                continue
-            }
-            i += 1
-        }
-        return state
-    }
-
-    /// Insert a space after `#` for inline comments lacking one.
-    /// Skips when `#` sits inside a string literal.
-    private static func normalizeCommentSpace(_ line: String) -> String {
-        let chars = Array(line)
-        var inS: Character? = nil
-        var i = 0
-        while i < chars.count {
-            let c = chars[i]
-            if inS == nil {
-                if c == "'" || c == "\"" { inS = c; i += 1; continue }
-                if c == "#" {
-                    // Convert `#x` (where x is a non-space, non-#
-                    // character) to `# x`. Skip if next char is space,
-                    // `#`, `!` (shebang), or end of line.
-                    if i + 1 < chars.count {
-                        let next = chars[i + 1]
-                        if next != " " && next != "#" && next != "!" {
-                            var out = String(chars[0...i])
-                            out.append(" ")
-                            out.append(contentsOf: chars[(i + 1)...])
-                            return out
-                        }
-                    }
-                    return line
-                }
+                while i < chars.count, chars[i] != quote { i += chars[i] == "\\" ? 2 : 1 }
+                i += 1
             } else {
-                if c == "\\" { i += 2; continue }
-                if c == inS { inS = nil }
+                i += 1
             }
-            i += 1
         }
-        return line
+        return (state, nil)
     }
 }

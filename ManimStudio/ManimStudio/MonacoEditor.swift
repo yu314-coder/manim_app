@@ -23,14 +23,16 @@ final class MonacoController {
     func runAction(_ id: String) {
         view?.runEditorAction(id)
     }
-    /// Render-error markers parsed from a Python traceback. Pass an
-    /// empty array to clear them after a fresh render.
-    func setMarkers(_ markers: [MonacoEditorView.EditorMarker]) {
-        view?.setMarkers(markers)
-    }
-    /// Insert a string at the current cursor position.
-    func insertCode(_ text: String) {
-        view?.insertCode(text)
+    /// Shows a line and puts the cursor on it.
+    func goToLine(_ line: Int) { view?.goToLine(line) }
+    /// Runs the whole text through `format`, as one step that can be undone.
+    func reformat(_ format: @escaping (String) -> String) {
+        guard let view else { return }
+        view.latestText { text in
+            let old = text ?? view.currentText
+            let new = format(old)
+            if new != old { view.setCode(new, keepPlace: true) }
+        }
     }
     /// The code's size, from the editor pane's size menu.
     func setFontSize(_ size: CGFloat) { view?.setFontSize(size) }

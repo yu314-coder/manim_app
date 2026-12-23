@@ -50,6 +50,8 @@ struct TabBarView: View {
                                 radius: 6, y: 1)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(tab.title)
+                    .accessibilityAddTraits(selection == tab ? .isSelected : [])
                     .hoverEffect(.highlight)   // trackpad pointer feedback on iPad
                 }
             }
@@ -105,6 +107,7 @@ struct BottomTabBar: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
         .padding(.top, 7)

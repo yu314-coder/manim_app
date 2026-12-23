@@ -1,9 +1,5 @@
-// RenderLibrary.swift — the list of past renders, shared by the Present
-// cover and anything else that needs to offer "play an earlier clip".
-//
-// Renders land in Documents/ToolOutputs/ (same tree HistoryView lists).
-// This is the video-only view of that tree, newest first, plus a
-// thumbnail cache.
+// RenderLibrary.swift — the past renders as the app shows them: History, the
+// Present cover, the header, System. RenderOutputs has the files themselves.
 //
 // Thumbnailing is deliberately SERIAL. AVAssetImageGenerator decodes at
 // the asset's native resolution regardless of `maximumSize` — that cap
@@ -14,105 +10,74 @@
 // most one full-size frame exists at a time.
 import Foundation
 import AVFoundation
+import ImageIO
 import UIKit
 import Combine
 
-// MARK: - Item
-
-struct RenderItem: Identifiable, Hashable {
-    let url: URL
-    let modified: Date
-    let size: Int64
-
-    var id: URL { url }
-    var name: String { url.lastPathComponent }
-
-    /// "Today 14:32 · 12.4 MB" — the caption under a filmstrip thumbnail.
-    var subtitle: String {
-        let d = DateFormatter()
-        if Calendar.current.isDateInToday(modified) {
-            d.dateFormat = "'Today' HH:mm"
-        } else if Calendar.current.isDateInYesterday(modified) {
-            d.dateFormat = "'Yesterday' HH:mm"
-        } else {
-            d.dateFormat = "d MMM HH:mm"
-        }
-        let bytes = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
-        return "\(d.string(from: modified)) · \(bytes)"
-    }
-}
-
 // MARK: - Store
 
-/// Newest-first list of every playable render on disk. A singleton so the
-/// header (which decides whether to show the Present button) and the
-/// presentation cover (which lists them) agree without rescanning twice.
+/// Every result on disk, newest first. One for the app, so History, Present
+/// and the header agree, and deleting in one shows in the others.
 final class RenderLibraryStore: ObservableObject {
     static let shared = RenderLibraryStore()
 
+    @Published private(set) var items: [RenderItem] = []
+    /// The ones AVPlayer can play, for Present.
     @Published private(set) var videos: [RenderItem] = []
-    private var scanning = false
+    /// The first look at the disk is done, so an empty list means none.
+    @Published private(set) var scanned = false
+
+    var totalSize: Int64 { items.reduce(0) { $0 + $1.size } }
+
+    /// When the render in progress began. Its files aren't listed, and can't
+    /// be deleted, until it is over.
+    private var running: Date?
+
+    /// All file work, in order, off the main thread.
+    private let files = DispatchQueue(label: "renders.files", qos: .userInitiated)
 
     private init() {}
 
-    // `nonisolated` so the off-main scan below can read them: with
-    // SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor these would otherwise be
-    // MainActor-bound, which is a warning today and an error under the
-    // Swift 6 language mode. Both are immutable/Sendable, so there is
-    // nothing to race on.
-    nonisolated static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+    /// Once at launch: what earlier runs left over goes (one that was cut
+    /// short, say), then the list is read.
+    func start() { tidy() }
 
-    nonisolated static var outputDir: URL? {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
-            .first?.appendingPathComponent("ToolOutputs", isDirectory: true)
+    func refresh() { change {} }
+
+    func renderStarted() { running = .now }
+
+    func renderEnded() {
+        running = nil
+        tidy()
     }
 
-    /// Rescan off the main thread. Cheap enough to call on every appear.
-    func refresh() {
-        guard !scanning else { return }
-        scanning = true
-        Task.detached(priority: .utility) {
-            let found = Self.scan()
-            await MainActor.run {
-                self.videos = found
-                self.scanning = false
+    func delete(_ item: RenderItem) { change { RenderOutputs.delete(item) } }
+
+    func deleteAll(then: @escaping () -> Void = {}) {
+        let date = running ?? .now
+        change({ RenderOutputs.deleteAll(before: date) }, then: then)
+    }
+
+    /// The date is taken here, not when the work gets its turn: a render
+    /// started in between must not be tidied while it runs.
+    private func tidy() {
+        let date = Date.now
+        change { RenderOutputs.tidy(before: date) }
+    }
+
+    /// Runs `work` on the files, then reads the list again.
+    private func change(_ work: @escaping @Sendable () -> Void, then: @escaping () -> Void = {}) {
+        let date = running
+        files.async {
+            work()
+            let found = RenderOutputs.all(before: date ?? .distantFuture)
+            DispatchQueue.main.async {
+                self.items = found
+                self.videos = found.filter { $0.kind == .video && $0.url.pathExtension.lowercased() != "webm" }
+                self.scanned = true
+                then()
             }
         }
-    }
-
-    /// `nonisolated` because FileManager's enumerator is not usable from an
-    /// actor-isolated async context — it has to run on a plain thread.
-    nonisolated static func scan() -> [RenderItem] {
-        guard let dir = outputDir,
-              let walker = FileManager.default.enumerator(
-                at: dir,
-                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey,
-                                             .isRegularFileKey],
-                options: [.skipsHiddenFiles])
-        else { return [] }
-
-        var found: [RenderItem] = []
-        for case let url as URL in walker {
-            // Skip manim's per-animation scratch files. A 30-animation
-            // render leaves dozens of `uncached_NNNNN.mp4` fragments next
-            // to the real output; listing them would bury the finished
-            // clip the user actually wants to present.
-            if url.pathComponents.contains("partial_movie_files") { continue }
-            if url.lastPathComponent.hasPrefix("uncached_") { continue }
-
-            guard videoExtensions.contains(url.pathExtension.lowercased()) else { continue }
-            let vals = try? url.resourceValues(forKeys: [
-                .isRegularFileKey, .contentModificationDateKey, .fileSizeKey])
-            guard vals?.isRegularFile == true else { continue }
-            // A file still being written has no useful frames yet.
-            let bytes = Int64(vals?.fileSize ?? 0)
-            guard bytes > 0 else { continue }
-
-            found.append(RenderItem(url: url,
-                                    modified: vals?.contentModificationDate ?? .distantPast,
-                                    size: bytes))
-        }
-        return found.sorted { $0.modified > $1.modified }
     }
 }
 
@@ -123,25 +88,74 @@ final class RenderLibraryStore: ObservableObject {
 private actor ThumbnailGenerator {
     static let shared = ThumbnailGenerator()
 
+    /// Where in a render to look for something to show. Most has been drawn
+    /// late in it, though a scene may clear the screen before it ends, and
+    /// it nearly always opens on nothing.
+    private nonisolated static let places = [0.7, 0.45, 0.9, 0.2]
+
     func thumbnail(for url: URL) async -> UIImage? {
-        let asset = AVURLAsset(url: url)
+        switch RenderOutputs.kind(of: url) {
+        case .image: return picture(url)
+        case .page:  // The page of an HTML render plays the video beside it.
+            guard let video = RenderOutputs.video(of: url) else { return nil }
+            return await frame(of: video)
+        default:     return await frame(of: url)
+        }
+    }
+
+    private func frame(of video: URL) async -> UIImage? {
+        let asset = AVURLAsset(url: video)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.maximumSize = CGSize(width: 480, height: 480)
-        // Loose tolerance → the generator can use the nearest keyframe
-        // instead of decoding forward to an exact time.
-        gen.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
-        gen.requestedTimeToleranceAfter  = CMTime(seconds: 1, preferredTimescale: 600)
-
-        // Sample ~10% in: manim scenes routinely open on an empty frame,
-        // and a wall of black thumbnails is useless for picking a clip.
         let duration = (try? await asset.load(.duration))?.seconds ?? 0
-        let t = duration > 0.4
-            ? CMTime(seconds: duration * 0.1, preferredTimescale: 600)
-            : .zero
+        // Any frame around there will do, which saves decoding. Not a whole
+        // second off, or a short clip would show its first, empty one.
+        let around = CMTime(seconds: min(1, duration * 0.08), preferredTimescale: 600)
+        gen.requestedTimeToleranceBefore = around
+        gen.requestedTimeToleranceAfter = around
 
-        guard let (cg, _) = try? await gen.image(at: t) else { return nil }
-        return UIImage(cgImage: cg)
+        var first: CGImage?
+        for place in Self.places {
+            let time = CMTime(seconds: duration * place, preferredTimescale: 600)
+            guard let frame = try? await gen.image(at: time).image else { continue }
+            if Self.showsSomething(frame) { return UIImage(cgImage: frame) }
+            first = first ?? frame
+        }
+        return first.map { UIImage(cgImage: $0) }
+    }
+
+    /// A PNG, or a frame of a GIF.
+    private func picture(_ url: URL) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let count = CGImageSourceGetCount(source)
+        var first: CGImage?
+        for place in count > 1 ? Self.places : [0] {
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, Int(Double(count) * place), [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 480,
+            ] as CFDictionary) else { continue }
+            if Self.showsSomething(image) { return UIImage(cgImage: image) }
+            first = first ?? image
+        }
+        return first.map { UIImage(cgImage: $0) }
+    }
+
+    /// Not one colour all over.
+    private nonisolated static func showsSomething(_ image: CGImage) -> Bool {
+        let width = image.width, height = image.height
+        guard width > 0, height > 0,
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return true }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        // The pixels are the context's, and go with it.
+        return withExtendedLifetime(context) {
+            guard let data = context.data else { return true }
+            let greys = UnsafeRawBufferPointer(start: data, count: width * height)
+            guard let darkest = greys.min(), let lightest = greys.max() else { return true }
+            return lightest - darkest > 24
+        }
     }
 }
 

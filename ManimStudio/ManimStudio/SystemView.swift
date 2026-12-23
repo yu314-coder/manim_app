@@ -9,8 +9,8 @@
 // Cheap-on-appear by design: the Packages tab already taught us not to do
 // heavy work when a tab opens (see "Packages tab opens instantly"). So the
 // synchronous pass is only ProcessInfo + a couple of stat() calls, and the
-// one expensive item (walking ToolOutputs to size the renders) runs off the
-// main actor and fills in when it lands. No Python is started here.
+// renders come from RenderLibraryStore, which lists them off the main
+// thread. No Python is started here.
 import SwiftUI
 import Combine
 import Darwin
@@ -34,18 +34,27 @@ final class SystemInfoModel: ObservableObject {
     // Storage
     @Published var diskFreeBytes:  Int64 = 0
     @Published var diskTotalBytes: Int64 = 0
-    /// Filled asynchronously — nil until the ToolOutputs walk finishes.
-    @Published var rendersBytes: Int64?
-    @Published var rendersCount: Int?
 
     // Python environment
     @Published var pythonVersion   = "—"
     @Published var stdlibPresent   = false
     @Published var sitePackageDirs = 0
 
-    private var walkTask: Task<Void, Never>?
+    private var changes: Set<AnyCancellable> = []
 
-    init() { refresh() }
+    init() {
+        refresh()
+        // Both change while the tab is open: a long render heats the device.
+        for name in [ProcessInfo.thermalStateDidChangeNotification, .NSProcessInfoPowerStateDidChange] {
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.thermal = ProcessInfo.processInfo.thermalState
+                    self?.lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                }
+                .store(in: &changes)
+        }
+    }
 
     func refresh() {
         let pi = ProcessInfo.processInfo
@@ -73,18 +82,7 @@ final class SystemInfoModel: ObservableObject {
         stdlibPresent   = env.stdlib
         sitePackageDirs = env.siteDirs
 
-        // Expensive: size the render output dir off the main actor.
-        rendersBytes = nil
-        rendersCount = nil
-        walkTask?.cancel()
-        walkTask = Task { [weak self] in
-            let (bytes, count) = await Self.measureRenders()
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self?.rendersBytes = bytes
-                self?.rendersCount = count
-            }
-        }
+        RenderLibraryStore.shared.refresh()
     }
 
     // MARK: gathering
@@ -121,7 +119,7 @@ final class SystemInfoModel: ObservableObject {
     /// hardcoding it: lib-dynload holds files like
     /// `_ssl.cpython-314-iphoneos.so`, so "314" → "3.14". If the layout ever
     /// changes the tab says "unknown" rather than confidently lying.
-    private static func pythonEnvironment()
+    static func pythonEnvironment()
     -> (version: String, stdlib: Bool, siteDirs: Int) {
         let fm = FileManager.default
         let bundle = Bundle.main.bundleURL
@@ -155,40 +153,11 @@ final class SystemInfoModel: ObservableObject {
         return (version, hasStdlib, siteDirs)
     }
 
-    /// Total bytes + file count under Documents/ToolOutputs (where renders
-    /// land). Runs off the main actor — this can be thousands of frames.
-    private static func measureRenders() async -> (Int64, Int) {
-        await Task.detached(priority: .utility) { walkRenders() }.value
-    }
-
-    /// Synchronous on purpose: a directory enumerator's iterator is
-    /// unavailable from async contexts (an error in Swift 6), so the walk
-    /// lives in a plain function that the detached task calls.
-    private nonisolated static func walkRenders() -> (Int64, Int) {
-        guard let dir = FileManager.default
-            .urls(for: .documentDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("ToolOutputs", isDirectory: true),
-              let walker = FileManager.default.enumerator(
-                at: dir,
-                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-                options: [.skipsHiddenFiles])
-        else { return (0, 0) }
-
-        var bytes: Int64 = 0
-        var count = 0
-        for case let url as URL in walker {
-            let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard v?.isRegularFile == true else { continue }
-            bytes += Int64(v?.fileSize ?? 0)
-            count += 1
-        }
-        return (bytes, count)
-    }
-
     // MARK: diagnostics report
 
     /// Plain-text dump for bug reports — the reason this tab exists.
     func diagnosticsReport(usedRAM: UInt64, peakRAM: UInt64) -> String {
+        let library = RenderLibraryStore.shared
         let b = Bundle.main.infoDictionary
         let version = b?["CFBundleShortVersionString"] as? String ?? "?"
         // The build number is developer-only everywhere else in the UI, so
@@ -209,11 +178,10 @@ final class SystemInfoModel: ObservableObject {
         \(SystemView.bytes(Int64(totalRAMBytes))) total
         Thermal     \(SystemView.thermalLabel(thermal))\(lowPower ? " · Low Power ON" : "")
         Disk        \(f(diskFreeBytes)) free of \(f(diskTotalBytes))
-        Renders     \(rendersCount.map(String.init) ?? "?") files · \
-        \(rendersBytes.map(f) ?? "?")
+        Renders     \(library.items.count) files · \(f(library.totalSize))
         Python      \(pythonVersion) · stdlib \(stdlibPresent ? "OK" : "MISSING") · \
         \(sitePackageDirs) site dirs
-        GPU accel   \(d.object(forKey: "manim_gpu_on") as? Bool ?? true ? "on" : "off")
+        GPU accel   \(d.object(forKey: "manim_gpu_on") as? Bool ?? true ? "on (4K and larger)" : "off")
         Render      \(d.string(forKey: "manim_final_quality") ?? "1080p") @ \
         \(d.integer(forKey: "manim_final_fps") == 0 ? 30 : d.integer(forKey: "manim_final_fps"))fps · \
         \(d.string(forKey: "manim_format") ?? "mp4")
@@ -226,7 +194,8 @@ final class SystemInfoModel: ObservableObject {
 struct SystemView: View {
     @ObservedObject private var theme = ThemeManager.shared   // accent → live retint
     @StateObject private var info = SystemInfoModel()
-    @StateObject private var ram  = RAMSampler()
+    @ObservedObject private var ram = RAMSampler.shared
+    @ObservedObject private var library = RenderLibraryStore.shared
 
     @AppStorage("manim_gpu_on")        private var gpuOn = true
     @AppStorage("manim_final_quality") private var finalQuality = "1080p"
@@ -390,14 +359,13 @@ struct SystemView: View {
 
     private var renderSection: some View {
         section("Rendering", icon: "film") {
-            row("GPU acceleration", gpuOn ? "CairoMetal · on" : "software · off",
+            row("GPU acceleration", gpuOn ? "on · 4K and larger" : "off",
                 tint: gpuOn ? Theme.green : Theme.amber)
             row("Final quality", finalQuality)
             row("Frame rate", "\(finalFPS) fps")
             row("Format", format)
-            row("Renders on disk", info.rendersBytes.map {
-                "\(info.rendersCount ?? 0) files · \(Self.bytes($0))"
-            } ?? "measuring…")
+            row("Renders on disk", library.scanned
+                ? "\(library.items.count) files · \(Self.bytes(library.totalSize))" : "measuring…")
             row("Render log", "PTY")
         }
     }
@@ -491,6 +459,7 @@ struct SystemView: View {
                     Capsule().fill(tint)
                         .frame(width: max(0, min(1, fraction)) * geo.size.width)
                 }
+                .filling(geo)
             }
             .frame(height: 6)
             Text(detail)
@@ -552,4 +521,10 @@ struct SystemView: View {
         @unknown default: return Theme.textDim
         }
     }
+}
+
+extension BundledPackages {
+    /// For Settings and the Gallery.
+    static let manimVersion = all.first { $0.name == "manim" }?.version ?? "?"
+    static let pythonVersion = SystemInfoModel.pythonEnvironment().version
 }

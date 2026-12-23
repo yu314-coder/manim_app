@@ -70,6 +70,10 @@ final class MonacoEditorView: UIView {
     /// Monaco has loaded and taken the code.
     var isEditorReady: Bool { isReady }
     private var pendingSetCode: (code: String, language: String)?
+    /// The page's process ended while the app was in the background.
+    private var reloadOnReturn = false
+    /// Asked for before the page had loaded: inserted once it has the code.
+    private var pendingInserts: [String] = []
     /// Font size in points; Monaco's own default until a pane sets one.
     private var fontSize: CGFloat = 13
     /// When the page started loading, for the "ready" log line.
@@ -223,6 +227,9 @@ final class MonacoEditorView: UIView {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(workspaceTabShown),
                 name: .workspaceTabShown, object: nil)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(appReturning),
+                name: UIApplication.willEnterForegroundNotification, object: nil)
             keyBarPresenter.onTypingOnScreenChange = { [weak self] onScreen in
                 self?.typingOnScreen = onScreen
                 self?.applyTypingMode()
@@ -401,7 +408,10 @@ final class MonacoEditorView: UIView {
     /// but `model.setValue(code)` never ran because the JS snippet
     /// threw, and the error vanished into `evaluateJavaScript`'s nil
     /// completion handler.
-    func setCode(_ code: String, language: String = "python") {
+    ///
+    /// `keepPlace`: it's the same code laid out anew (Format), so the cursor
+    /// and the scroll position stay.
+    func setCode(_ code: String, language: String = "python", keepPlace: Bool = false) {
         guard isReady else {
             pendingSetCode = (code, language)
             return
@@ -412,7 +422,7 @@ final class MonacoEditorView: UIView {
             return
         }
         let escaped = escapeForTemplate(code)
-        let js = "window.__editor.setCode(`\(escaped)`, '\(language)'); true;"
+        let js = "window.__editor.setCode(`\(escaped)`, '\(language)', \(keepPlace)); true;"
         webView.evaluateJavaScript(js) { [weak self] _, err in
             guard let err = err else { return }
             // Log the failure AND retry once on the next runloop tick.
@@ -454,9 +464,12 @@ final class MonacoEditorView: UIView {
         }
     }
 
-    /// Insert (replace current selection with) a code block. Used for "Apply to Editor".
+    /// Adds code on lines of its own, near the cursor (see editor.html).
     func insertCode(_ code: String) {
-        guard isReady else { return }
+        guard isReady else {
+            pendingInserts.append(code)
+            return
+        }
         if !Self.monacoEnabled {
             let range = fallbackTextView.selectedRange
             if let textRange = fallbackTextView.selectedTextRange {
@@ -473,6 +486,12 @@ final class MonacoEditorView: UIView {
         }
         let escaped = escapeForTemplate(code)
         webView.evaluateJavaScript("window.__editor.insertCode(`\(escaped)`)")
+    }
+
+    /// Shows `line` (from 1) and puts the cursor on it.
+    func goToLine(_ line: Int) {
+        guard isReady, Self.monacoEnabled else { return }
+        webView.evaluateJavaScript("window.__editor.goToLine(\(line))")
     }
 
     /// Re-tag the editor's syntax-highlighting language without
@@ -514,6 +533,21 @@ final class MonacoEditorView: UIView {
             let text = result as? String ?? self?.currentText ?? ""
             completion(text)
         }
+    }
+
+    /// The text in the editor this moment, with what was typed since the last
+    /// report (they come a little after the last key). nil when the editor
+    /// isn't loaded or doesn't answer at once.
+    func latestText(completion: @escaping (String?) -> Void) {
+        guard isReady, Self.monacoEnabled else { return completion(nil) }
+        var answered = false
+        func answer(_ text: String?) {
+            guard !answered else { return }
+            answered = true
+            completion(text)
+        }
+        webView.evaluateJavaScript("window.__editor.getText()") { result, _ in answer(result as? String) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { answer(nil) }
     }
 
     /// Push a pre-built `{"modules": {mod: {name: kind, ...}, ...}}` JSON
@@ -622,6 +656,14 @@ extension MonacoEditorView: WKScriptMessageHandler {
                 pendingSetCode = nil
                 setCode(pending.code, language: pending.language)
             }
+            // After the code, which the pane hands over on the next turn of
+            // the main queue (onEditorReady).
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let inserts = self.pendingInserts
+                self.pendingInserts = []
+                inserts.forEach(self.insertCode)
+            }
             // Push symbol index now that JS is ready
             pushSymbolIndex()
             applyTypingMode()
@@ -706,10 +748,20 @@ extension MonacoEditorView: WKNavigationDelegate {
     /// while the editor wasn't showing (it stays alive between panes).
     /// Load it again with the code it had, rather than leave it blank.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        CrashLogger.shared.log("editor: web content process ended — reloading", tag: "editor")
+        // Behind other apps (a render carrying on there) memory is what's
+        // short: iOS would only end it again. Load it when it's looked at.
+        reloadOnReturn = UIApplication.shared.applicationState == .background
+        CrashLogger.shared.log("editor: web content process ended — "
+                               + (self.reloadOnReturn ? "reloading when the app is back" : "reloading"), tag: "editor")
         isReady = false
         keyBarPresenter.isActive = false
         if pendingSetCode == nil { pendingSetCode = (currentText, "python") }
+        if !reloadOnReturn { loadEditor() }
+    }
+
+    @objc private func appReturning() {
+        guard reloadOnReturn else { return }
+        reloadOnReturn = false
         loadEditor()
     }
 }

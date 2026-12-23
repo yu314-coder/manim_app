@@ -54,7 +54,7 @@ enum VideoEncoderProbe {
         var session: VTCompressionSession?
         let created = VTCompressionSessionCreate(
             allocator: kCFAllocatorDefault,
-            width: Int32(width), height: Int32(height),
+            width: Int32(clamping: width), height: Int32(clamping: height),
             codecType: codec,
             encoderSpecification: nil,
             imageBufferAttributes: nil,
@@ -98,11 +98,18 @@ enum VideoEncoderProbe {
         hardwareAvailable(codec: kCMVideoCodecType_HEVC, width: width, height: height)
     }
 
-    /// What `auto` would choose at this size — the same order the render uses.
-    static func autoChoice(width: Int, height: Int) -> String {
-        if h264Available(width: width, height: height) { return "H.264" }
-        if hevcAvailable(width: width, height: height) { return "HEVC" }
-        return "mpeg4 (software)"
+    /// What a render of this size is encoded with when Controls says `choice`
+    /// (auto, h264, hevc or mpeg4), or nil if nothing on this device can.
+    static func encoder(for choice: String, width: Int, height: Int) -> (name: String, hardware: Bool)? {
+        if choice != "mpeg4" {
+            let h264 = h264Available(width: width, height: height)
+            if h264, choice != "hevc" { return ("H.264", true) }
+            if hevcAvailable(width: width, height: height) { return ("HEVC", true) }
+            if h264 { return ("H.264", true) }
+        }
+        // MPEG-4 has 13 bits for each side.
+        if max(width, height) <= 8190 { return ("MPEG-4", false) }
+        return choice == "mpeg4" ? encoder(for: "auto", width: width, height: height) : nil
     }
 
     /// Highest ladder entry this codec still encodes in hardware, for display.

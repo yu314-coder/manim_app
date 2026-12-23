@@ -28,6 +28,10 @@ when the app returns to the foreground.
 A render whose encoder never fails is untouched: nothing here changes a clip
 until an encode has failed, and combining without a split is manim's own.
 
+join() is the same re-encoding for whole scenes, for manimstudio_output.py:
+"All scenes" makes one video of them, and they may be encoded differently for
+the same reason.
+
 ManimStudio's code, installed by the render wrapper in PythonRuntime.swift.
 python-ios-lib's manim is left as it is.
 """
@@ -35,7 +39,13 @@ python-ios-lib's manim is left as it is.
 import os
 import time
 
-__all__ = ["install", "software_codec"]
+from manimstudio_gpu import in_front
+
+__all__ = ["hardware_options", "install", "join", "software_codec"]
+
+#: Set by install(): join(paths) writes the clips one after another, silent,
+#: into one new file in a single encoding, and returns its path.
+join = None
 
 #: The encoders a failure is recovered from. Everything else fails as before.
 HARDWARE = ("h264_videotoolbox", "hevc_videotoolbox")
@@ -44,6 +54,9 @@ HARDWARE = ("h264_videotoolbox", "hevc_videotoolbox")
 #: sizes only, as yuv420p needs.
 MPEG4_MAX = 8190
 MPEG2_MAX = 16382
+
+#: The longest side of a picture cairo can draw.
+CAIRO_MAX = 32767
 
 #: The software encoders run at a fixed quantiser rather than a bitrate:
 #: -q:v 2 in ffmpeg terms (global_quality = q * FF_QP2LAMBDA). That keeps
@@ -62,6 +75,27 @@ def _log(message):
     print(f"[manim] {message}", flush=True)
 
 
+def hardware_options(codec):
+    """What manim's own open_partial_movie_stream gives VideoToolbox.
+
+    Each frame is encoded as it arrives, with a keyframe every second. And
+    encoding waits once a few frames are under way: a finished video is read
+    back faster than it is encoded, and VideoToolbox would hold all of it in
+    memory.
+    """
+    from manim import config
+    from manim.scene import scene_file_writer as _sfw
+
+    options = {"realtime": "1", "g": str(max(int(config.frame_rate), 1))}
+    try:
+        pending = _sfw._encoder_pending_frames()
+        if pending and _sfw._caps_pending_frames(codec):
+            options["max_pending_frames"] = str(pending)
+    except Exception:
+        pass
+    return options
+
+
 def software_codec(width, height):
     """(encoder, options, pixel format, extension) for a software clip.
 
@@ -75,6 +109,26 @@ def software_codec(width, height):
     if width <= MPEG2_MAX and height <= MPEG2_MAX:
         return "mpeg2video", options, "yuv420p", ".mov"
     return "mjpeg", options, "yuvj420p", ".mov"
+
+
+def _check_size(width, height):
+    """Raises for a video no encoder on this device can make.
+
+    What the hardware takes above 8190 pixels differs from device to device.
+    Without this, the render would only find out at its end, and wait there
+    for an encoder that never comes. In the background it can't be asked.
+    Nor can cairo draw a frame above CAIRO_MAX, whoever would encode it.
+    """
+    from manim.utils import ios_encoder
+    largest = max(width, height)
+    if largest <= MPEG4_MAX or largest <= CAIRO_MAX and (
+            not in_front()
+            or ios_encoder.hardware_hevc_available(width, height)
+            or ios_encoder.hardware_h264_available(width, height)):
+        return
+    raise ValueError(
+        f"This device can't make a video of {width}×{height} pixels. "
+        f"Choose a smaller size: up to {MPEG4_MAX} pixels a side always works.")
 
 
 def _remove(path):
@@ -129,11 +183,6 @@ def install(SceneFileWriter, *, hardware_codec=None, on_phase=None,
 
     def _rate():
         return _sfw.to_av_frame_rate(config.frame_rate)
-
-    def _hardware_options():
-        # What open_partial_movie_stream gives VideoToolbox: encode each
-        # frame as it arrives, keyframe every second.
-        return {"realtime": "1", "g": str(max(int(config.frame_rate), 1))}
 
     def _pick_hardware(width, height, fallback="h264_videotoolbox"):
         if hardware_codec is not None:
@@ -223,7 +272,7 @@ def install(SceneFileWriter, *, hardware_codec=None, on_phase=None,
             # new one works wherever iOS allows hardware encoding.
             path = f"{stem}.ms{len(segments) + 1}{ext}"
             try:
-                opened = _open(path, codec, _hardware_options(),
+                opened = _open(path, codec, hardware_options(codec),
                                tag=_pick_hardware(width, height, codec)[1])
                 software = False
                 _log(f"the hardware encoder stopped during animation "
@@ -255,6 +304,8 @@ def install(SceneFileWriter, *, hardware_codec=None, on_phase=None,
         if not hasattr(self, "_ms_segments"):
             # Clip path -> the clips its animation continued in, in order.
             self._ms_segments = {}
+            if not config.transparent:      # made without either encoder
+                _check_size(config.pixel_width, config.pixel_height)
         self._ms_clip = _Clip()
         return _orig_open(self, *args, **kwargs)
 
@@ -311,10 +362,30 @@ def install(SceneFileWriter, *, hardware_codec=None, on_phase=None,
                     bytes(context.extradata or b""))
 
     def _frames_of(paths):
+        """The picture for every frame time of the clips, one after another.
+
+        A wait() is written as its first and last frame with the time in
+        between skipped, so frames can't simply be counted: a picture that
+        stays longer than one frame time is given out once for each.
+        """
+        rate = float(_rate())
         for path in paths:
             with av.open(path) as container:
+                held = start = None
+                given = 0
                 for frame in container.decode(video=0):
-                    yield frame
+                    if frame.pts is None:
+                        continue
+                    at = float(frame.pts * frame.time_base)
+                    if start is None:
+                        start = at
+                    due = int(round((at - start) * rate))
+                    while held is not None and given < due:
+                        yield held
+                        given += 1
+                    held = frame
+                if held is not None:
+                    yield held
 
     class _HardwareLost(Exception):
         pass
@@ -325,8 +396,13 @@ def install(SceneFileWriter, *, hardware_codec=None, on_phase=None,
         count = 0
         try:
             for frame in _frames_of(paths):
+                if check_cancel is not None:
+                    check_cancel()
                 frame.pts = count
                 frame.time_base = stream.codec_context.time_base
+                # Decoded frames remember being a key frame, and the encoder
+                # would make each repeat of one a key frame again.
+                frame.pict_type = 0
                 try:
                     for packet in stream.encode(frame):
                         container.mux(packet)
@@ -348,17 +424,19 @@ def install(SceneFileWriter, *, hardware_codec=None, on_phase=None,
             container.close()
         return count
 
-    def _join(writer, paths):
+    def _join(paths):
         """Re-encode clips in different encodings into one file."""
         width, height = config.pixel_width, config.pixel_height
         folder = os.path.dirname(str(paths[0]))
         waiting = False
+        tries_in_front = 0
         while True:
             codec, tag = _pick_hardware(width, height)
-            out_path = os.path.join(folder, "ms_joined.mp4")
+            # Hidden: it isn't a result, and it is half-written for a while.
+            out_path = os.path.join(folder, ".ms_joined.mp4")
             try:
                 count = _write_joined(paths, out_path, codec,
-                                      _hardware_options(), "yuv420p", tag)
+                                      hardware_options(codec), "yuv420p", tag)
                 if waiting and on_phase is not None:
                     on_phase("finishing")
                 _log(f"joined {len(paths)} clips into one video "
@@ -369,7 +447,7 @@ def install(SceneFileWriter, *, hardware_codec=None, on_phase=None,
                 hardware_error = f"{type(error).__name__}: {error}"
             sw_codec, options, pix_fmt, ext = software_codec(width, height)
             if sw_codec == "mpeg4":
-                out_path = os.path.join(folder, "ms_joined" + ext)
+                out_path = os.path.join(folder, ".ms_joined" + ext)
                 count = _write_joined(paths, out_path, sw_codec, options,
                                       pix_fmt, None)
                 _log(f"joined {len(paths)} clips into one video with the "
@@ -385,6 +463,13 @@ def install(SceneFileWriter, *, hardware_codec=None, on_phase=None,
                 _log(f"a {width}×{height} video needs the hardware encoder, "
                      f"which isn't available right now ({hardware_error}). "
                      f"It will be written when you return to ManimStudio.")
+            # In front it is back within moments. If it isn't, it can't make
+            # this video, and waiting for it would never end.
+            tries_in_front = tries_in_front + 1 if in_front() else 0
+            if tries_in_front > 10:
+                raise RuntimeError(
+                    f"this device couldn't make the {width}×{height} video "
+                    f"({hardware_error}). Choose a smaller size.")
             if check_cancel is not None:
                 check_cancel()
             time.sleep(WAIT_SECONDS)
@@ -406,10 +491,13 @@ def install(SceneFileWriter, *, hardware_codec=None, on_phase=None,
             raise RuntimeError("the render wrote no video frames")
         if len({_encoding(path) for path in paths}) == 1:
             return _orig_combine(self, paths, output_file, *args, **kwargs)
-        joined = _join(self, paths)
+        joined = _join(paths)
         try:
             return _orig_combine(self, [joined], output_file, *args, **kwargs)
         finally:
             _remove(joined)
 
     SceneFileWriter.combine_files = combine_files
+
+    global join
+    join = _join

@@ -29,9 +29,24 @@ private typealias PySsizeT = Int
 final class PythonRuntime {
     static let shared = PythonRuntime()
 
+    /// An error a script ended with, for the editor.
+    struct ScriptError: Decodable {
+        /// Where it comes from in the script. Nil if it isn't the script's.
+        let line: Int?
+        let column: Int
+        let message: String
+    }
+
     struct ExecutionResult {
         let output: String
+        /// The run's finished file: a video, picture, web page or chart.
         let imagePath: String?
+        /// The script or one of its scenes ended with an error. There can be
+        /// a file all the same, from the scenes that worked.
+        var failed = false
+        var errors: [ScriptError] = []
+        /// The terminal's prompt. Empty while a command runs there.
+        var prompt = ""
     }
 
     struct LibraryProbe: Equatable {
@@ -64,38 +79,26 @@ final class PythonRuntime {
     private var toolOutputDirectoryURL: URL?
     private var environmentConfigured = false
     private let fileInputMode: Int32 = 257 // Py_file_input
-    /// Class-picker selection for the next `executeSync` run. "" = all
-    /// scenes (legacy default), "*" = all scenes (explicit), otherwise
-    /// the bare class name to render. Reset to "" by every executeSync
-    /// invocation after it's been pushed into the wrapper's globals.
-    private var targetSceneForNextRun: String = ""
 
     private init() {
         queue.setSpecific(key: queueKey, value: ())
     }
 
-    /// Single-shot Python execution with no streaming and no scene
-    /// targeting (renders all detected manim Scene subclasses).
+    /// Runs one of the app's own lookups (the package list, the network
+    /// check) and waits for it.
     func execute(code: String) -> ExecutionResult {
-        return execute(code: code, targetScene: nil, onOutput: nil)
+        run(code: code, targetScene: "", forUser: false, onOutput: nil)
     }
 
-    /// Streaming Python execution. `targetScene` is the result of a
-    /// class-picker dialog: pass nil or "" for the legacy "render all
-    /// detected Scene subclasses" behaviour, "*" for "render all"
-    /// (explicit), or the bare class name (e.g. "Lesson03_BuildPrism")
-    /// to render only that class. The wrapper script reads it from
-    /// `__codebench_target_scene` and filters its scene-class list
-    /// accordingly.
+    /// Runs the user's script and renders its scenes: all of them when
+    /// `targetScene` is nil or empty, else the one with that class name.
+    /// Stop (`requestRenderCancel`) ends it.
     func execute(code: String, targetScene: String?, onOutput: ((String) -> Void)?) -> ExecutionResult {
-        // Stash the picker selection in a property so executeSync (which
-        // doesn't take parameters) can read it from setGlobalString just
-        // before runStatements fires.
-        targetSceneForNextRun = targetScene ?? ""
-        return execute(code: code, onOutput: onOutput)
+        run(code: code, targetScene: targetScene ?? "", forUser: true, onOutput: onOutput)
     }
 
-    func execute(code: String, onOutput: ((String) -> Void)?) -> ExecutionResult {
+    private func run(code: String, targetScene: String, forUser: Bool,
+                     onOutput: ((String) -> Void)?) -> ExecutionResult {
         if let onOutput = onOutput {
             // Streaming mode: run Python on its queue, poll output file from caller thread
             let semaphore = DispatchSemaphore(value: 0)
@@ -116,7 +119,7 @@ final class PythonRuntime {
             try? FileManager.default.removeItem(atPath: stderrFile)
 
             queue.async {
-                result = self.executeSync(code: code)
+                result = self.executeSync(code: code, targetScene: targetScene, forUser: forUser)
                 semaphore.signal()
             }
 
@@ -158,10 +161,10 @@ final class PythonRuntime {
 
         // Non-streaming mode (original behavior)
         if DispatchQueue.getSpecific(key: queueKey) != nil {
-            return executeSync(code: code)
+            return executeSync(code: code, targetScene: targetScene, forUser: forUser)
         }
         return queue.sync {
-            executeSync(code: code)
+            executeSync(code: code, targetScene: targetScene, forUser: forUser)
         }
     }
 
@@ -253,18 +256,34 @@ final class PythonRuntime {
         PyErr_SetInterrupt()
     }
 
-    /// Request a cooperative cancel of an in-flight render. PyErr_SetInterrupt
-    /// alone is unreliable for this: it targets only Python's *main* thread
-    /// and only fires *between* bytecode instructions, so a long C-level
-    /// call (a cairo fill — up to ~45 s at 8K — or a numpy op) ignores it
-    /// until it returns. The render wrapper checks for this sentinel file
-    /// once per frame and raises KeyboardInterrupt when it appears, so Stop
-    /// aborts at the next frame boundary regardless of which thread the
-    /// render is on. The wrapper deletes the sentinel at render start.
+    /// Asks the running render or script to stop. PyErr_SetInterrupt alone
+    /// can't: it reaches only Python's *main* thread, and renders run on
+    /// another. The render wrapper looks for this file for as long as a run
+    /// lasts and raises KeyboardInterrupt in the thread that runs it.
     func requestRenderCancel() {
-        guard let dir = try? ensureToolOutputDirectory() else { return }
-        let sentinel = dir.appendingPathComponent("_cancel_render.txt")
-        try? Data("stop".utf8).write(to: sentinel)
+        guard let url = renderFile("_cancel_render.txt") else { return }
+        try? Data("stop".utf8).write(to: url)
+    }
+
+    /// Called when a run is started, before it is queued: a Stop left over
+    /// from an earlier run goes, one tapped from now on counts.
+    func prepareForRender() {
+        for name in ["_cancel_render.txt", "_latest_result.txt"] {
+            if let url = renderFile(name) { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    /// The newest finished file of the run in progress — a scene's video, a
+    /// chart — which the wrapper names as soon as it is complete.
+    func latestResult() -> URL? {
+        guard let url = renderFile("_latest_result.txt"),
+              let path = try? String(contentsOf: url, encoding: .utf8), !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
+    private func renderFile(_ name: String) -> URL? {
+        (try? ensureToolOutputDirectory())?.appendingPathComponent(name)
     }
 
     /// Where the render wrapper keeps the running render's progress (JSON:
@@ -304,7 +323,7 @@ final class PythonRuntime {
             if Py_IsInitialized() == 0 {
                 do {
                     try self.configureEnvironmentBeforeInitialize()
-                    PTYBridge.exportTTYEnv(cols: 80, rows: 24)
+                    PTYBridge.exportTTYEnv()
                     PTYBridge.shared.setupIfNeeded()
                     Py_Initialize()
                     guard Py_IsInitialized() != 0 else {
@@ -380,6 +399,31 @@ final class PythonRuntime {
         }
     }
 
+    // MARK: The terminal's size
+
+    private var pendingResize: DispatchWorkItem?
+
+    /// Hands COLUMNS and LINES on to Python, whose os.environ is a copy from
+    /// when it started. A moment later, for a window being resized.
+    func terminalResized() {
+        pendingResize?.cancel()
+        let work = DispatchWorkItem {
+            guard Py_IsInitialized() != 0 else { return }   // it will start with them
+            let gil = PyGILState_Ensure()
+            defer { PyGILState_Release(gil) }
+            Self.passOnTerminalSize()
+        }
+        pendingResize = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+
+    /// Call with the GIL held.
+    private static func passOnTerminalSize() {
+        guard let columns = getenv("COLUMNS").flatMap({ Int(String(cString: $0)) }),
+              let lines = getenv("LINES").flatMap({ Int(String(cString: $0)) }) else { return }
+        _ = PyRun_SimpleString("__import__('os').environ.update(COLUMNS='\(columns)', LINES='\(lines)')")
+    }
+
     /// Start the interactive shell REPL on a background thread. Idempotent
     /// — subsequent calls are no-ops. Reads forever from sys.stdin (which
     /// is dup2'd onto the PTY slave by PTYBridge), so everything the user
@@ -395,6 +439,7 @@ final class PythonRuntime {
         DispatchQueue.global(qos: .userInitiated).async {
             let gil = PyGILState_Ensure()
             defer { PyGILState_Release(gil) }
+            passOnTerminalSize()
             let ok = PyRun_SimpleString("""
             import threading, traceback, sys, faulthandler
             # Enable faulthandler at the bootstrap level so any C-level
@@ -573,13 +618,10 @@ print("__CODEBENCH_LIB_STATUS__=" + json.dumps(_codebench_lib_status))
         }
     }
 
-    private func executeSync(code: String) -> ExecutionResult {
-        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+    private func executeSync(code: String, targetScene: String, forUser: Bool) -> ExecutionResult {
+        guard code.contains(where: { !$0.isWhitespace }) else {
             return ExecutionResult(output: "Python tool error: empty code.", imagePath: nil)
         }
-
-        let execStart = Date()
 
         do {
             if Py_IsInitialized() == 0 {
@@ -589,7 +631,7 @@ print("__CODEBENCH_LIB_STATUS__=" + json.dumps(_codebench_lib_status))
                 // stderr before Python opens its own file objects. This is
                 // what makes pip, rich, tqdm, click, pytest etc. produce
                 // proper output: `os.isatty(1)` returns True.
-                PTYBridge.exportTTYEnv(cols: 80, rows: 24)
+                PTYBridge.exportTTYEnv()
                 PTYBridge.shared.setupIfNeeded()
                 Py_Initialize()
                 guard Py_IsInitialized() != 0 else {
@@ -651,7 +693,10 @@ print("__CODEBENCH_LIB_STATUS__=" + json.dumps(_codebench_lib_status))
             try configurePythonPathsIfNeeded(globals: globals)
 
             let toolDir = try ensureToolOutputDirectory()
-            let encoded = Data(trimmed.utf8).base64EncodedString()
+            // As it is in the editor: with blank lines at the top cut off,
+            // the line numbers in an error would point at the wrong lines.
+            Self.passOnTerminalSize()
+            let encoded = Data(code.utf8).base64EncodedString()
             try setGlobalString(encoded, key: "__codebench_code_b64", globals: globals)
             try setGlobalString(toolDir.path, key: "__codebench_tool_dir", globals: globals)
             // Where typeset formulas are kept between renders and launches
@@ -714,6 +759,7 @@ print("__CODEBENCH_LIB_STATUS__=" + json.dumps(_codebench_lib_status))
                 let storedFPS = UserDefaults.standard.integer(forKey: "manim_final_fps")
                 manimFPS     = storedFPS > 0 ? storedFPS : 30
             }
+            try setGlobalString(isPreview ? "1" : "0", key: "__codebench_is_preview", globals: globals)
             try setGlobalString(String(manimQuality), key: "__codebench_manim_quality", globals: globals)
             try setGlobalString(String(manimFPS),    key: "__codebench_manim_fps",     globals: globals)
 
@@ -724,8 +770,7 @@ print("__CODEBENCH_LIB_STATUS__=" + json.dumps(_codebench_lib_status))
             var customW = 0, customH = 0
             if !isPreview,
                (UserDefaults.standard.string(forKey: "manim_final_quality") ?? "").lowercased() == "custom" {
-                customW = UserDefaults.standard.integer(forKey: "manim_custom_width")
-                customH = UserDefaults.standard.integer(forKey: "manim_custom_height")
+                (customW, customH) = RenderResolution.pixelSize(forQuality: "Custom")
             }
             try setGlobalString(String(customW), key: "__codebench_manim_width",  globals: globals)
             try setGlobalString(String(customH), key: "__codebench_manim_height", globals: globals)
@@ -739,8 +784,9 @@ print("__CODEBENCH_LIB_STATUS__=" + json.dumps(_codebench_lib_status))
             let chosenFormat = (UserDefaults.standard.string(forKey: "manim_format") ?? "mp4").lowercased()
             // mp4 / mov / gif / html. "mov" is the transparent-background
             // (alpha) export: the wrapper flips manim's config.transparent,
-            // which switches the writer to .mov + qtrle. A stale "png" from
-            // an older build falls back to mp4. Preview always uses mp4.
+            // and turns the .mov manim then writes into HEVC with alpha,
+            // which iOS can play. A stale "png" from an older build falls
+            // back to mp4. Preview always uses mp4.
             let allowedFormats: Set<String> = ["mp4", "mov", "gif", "html"]
             let manimFormat = isPreview ? "mp4"
                 : (allowedFormats.contains(chosenFormat) ? chosenFormat : "mp4")
@@ -775,138 +821,39 @@ print("__CODEBENCH_LIB_STATUS__=" + json.dumps(_codebench_lib_status))
             try setGlobalString(String(qBudget > 0 ? qBudget : 256),
                                 key: "__codebench_queue_budget", globals: globals)
 
-            // Class-picker selection (set by execute(targetScene:)). "" /
-            // "*" = render all detected Scene subclasses (legacy); a
-            // bare class name = render only that one. We BAKE the value
-            // directly into the wrapper source as a Python literal
-            // rather than going through PyDict_SetItemString — the
-            // dict-set + globals().get() chain has been observed to
-            // return empty on the wrapper side under conditions that
-            // never reproduce in isolation (race between the Swift
-            // property store on the main thread, the queue dispatch,
-            // and the wrapper read). Source-substitution sidesteps that
-            // entirely: the value is part of the compiled bytecode.
-            let pickedTarget = targetSceneForNextRun
-            targetSceneForNextRun = ""
-            // Also push it into globals as a defensive backup so any
-            // legacy code path that still reads the global keeps working.
-            try setGlobalString(pickedTarget, key: "__codebench_target_scene", globals: globals)
+            // Only a run the user started looks for Stop. A lookup ahead of
+            // it in the queue would otherwise take the Stop meant for it.
+            try setGlobalString(forUser ? "1" : "0", key: "__codebench_stoppable", globals: globals)
+            // Results named from here on are this run's.
+            if let url = renderFile("_latest_result.txt") {
+                try? FileManager.default.removeItem(at: url)
+            }
+            // The scene to render goes in as a literal: read from a global,
+            // it has been seen to arrive empty.
             let wrapperSource = Self.executionWrapperScript.replacingOccurrences(
                 of: "__CODEBENCH_TARGET_SCENE_LITERAL__",
-                with: pythonQuoted(pickedTarget))
+                with: pythonQuoted(targetScene))
             try runStatements(wrapperSource, filename: "<offlinai-python-tool>", in: globals)
             let stdoutRaw = getGlobalString("__codebench_stdout", globals: globals)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let stdout = sanitizeToolStdout(stdoutRaw)
             let stderr = getGlobalString("__codebench_stderr", globals: globals)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            var imagePath = getGlobalString("__codebench_plot_path", globals: globals)
+            let imagePath = getGlobalString("__codebench_plot_path", globals: globals)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
-            // Fallback path discovery — three layers, each independent of
-            // Python globals. The wrapper's late assignment to
-            // __codebench_plot_path doesn't survive to here for reasons we
-            // haven't fully isolated (it's empty even though `[manim
-            // rendered] /…` lines fire right after each set). Same goes
-            // for __codebench_stdout sometimes. So we go straight to the
-            // sources of truth.
-            //
-            // Layer 1: scan the captured stdout (cheapest, in-memory).
-            // Layer 2: read the on-disk stream file directly (survives
-            //          when __codebench_stdout is empty too).
-            // Layer 3: walk the tool output directory and pick the most
-            //          recently-modified video/image file (fully decoupled
-            //          from Python — works even if both Python globals
-            //          and the stream file are missing).
-            // Track which fallback hit so we can surface it to the user
-            // terminal (NSLog goes to Xcode console only — invisible in
-            // log.txt). The string ends up in the diagnostic suffix on
-            // result.output so the user sees `[fallback] ...` in the
-            // terminal next to "$ Execution completed".
-            var fallbackHitNote = ""
-            // Diagnostic trail surfaced to the terminal so we can SEE
-            // what every layer of the fallback chain found. Without this
-            // a silent failure of all 3 layers manifests as just
-            // "[output] No image path" with no clue why.
-            var diagTrail: [String] = []
-
-            let pathLooksUsable: (String) -> Bool = { p in
-                !p.isEmpty && FileManager.default.fileExists(atPath: p)
-            }
-            diagTrail.append("[diag] global=\(imagePath.isEmpty ? "<empty>" : URL(fileURLWithPath: imagePath).lastPathComponent) usable=\(pathLooksUsable(imagePath))")
-
-            // Treat an `imagePath` whose file is missing as "no path" so
-            // the fallback dance still runs. This matters for manim,
-            // which sometimes leaves __codebench_plot_path pointing at a
-            // partial-frame .mp4 that gets unlinked when combine
-            // produces the final combined_scenes.mp4.
-            if !imagePath.isEmpty && !pathLooksUsable(imagePath) {
-                imagePath = ""
-            }
-
-            if !pathLooksUsable(imagePath) {
-                let scanned = Self.scanForLatestRenderedPath(in: stdoutRaw)
-                diagTrail.append("[diag] stdoutRaw len=\(stdoutRaw.count), stdout-scan=\(scanned.isEmpty ? "<none>" : URL(fileURLWithPath: scanned).lastPathComponent)")
-                if !scanned.isEmpty {
-                    imagePath = scanned
-                    fallbackHitNote = "[fallback] stdout-scan → \(URL(fileURLWithPath: scanned).lastPathComponent)"
-                }
-            }
-            if !pathLooksUsable(imagePath) {
-                let toolDir = (try? ensureToolOutputDirectory().path) ?? NSTemporaryDirectory()
-                let streamFile = (toolDir as NSString).appendingPathComponent("_stream_stdout.txt")
-                let streamExists = FileManager.default.fileExists(atPath: streamFile)
-                if let streamData = FileManager.default.contents(atPath: streamFile),
-                   let streamText = String(data: streamData, encoding: .utf8) {
-                    let scanned = Self.scanForLatestRenderedPath(in: streamText)
-                    diagTrail.append("[diag] streamFile exists=\(streamExists) len=\(streamText.count) scan=\(scanned.isEmpty ? "<none>" : URL(fileURLWithPath: scanned).lastPathComponent)")
-                    if !scanned.isEmpty {
-                        imagePath = scanned
-                        fallbackHitNote = "[fallback] stream-file → \(URL(fileURLWithPath: scanned).lastPathComponent)"
-                    }
-                } else {
-                    diagTrail.append("[diag] streamFile exists=\(streamExists) (no readable content)")
-                }
-            }
-            if !pathLooksUsable(imagePath) {
-                let toolDir = (try? ensureToolOutputDirectory().path) ?? NSTemporaryDirectory()
-                // Constrain the dir-scan to media produced DURING this run
-                // — otherwise a script that doesn't render anything (e.g.
-                // a pywebview / requests / data-only run) used to surface
-                // the previous manim video as if it were the new output.
-                if let recent = Self.mostRecentMediaFile(
-                    under: toolDir, modifiedSince: execStart) {
-                    imagePath = recent
-                    fallbackHitNote = "[fallback] dir-scan → \(URL(fileURLWithPath: recent).lastPathComponent)"
-                    diagTrail.append("[diag] dir-scan(\(toolDir)) → \(URL(fileURLWithPath: recent).lastPathComponent)")
-                } else {
-                    diagTrail.append("[diag] dir-scan(\(toolDir)) → <none after \(execStart))")
-                }
-            }
-
-            var finalImagePath: String?
-            if !imagePath.isEmpty, FileManager.default.fileExists(atPath: imagePath) {
-                finalImagePath = imagePath
-            } else if !imagePath.isEmpty {
-                NSLog("[python] __codebench_plot_path set to %@ but FileManager.fileExists returned false", imagePath)
-            }
+            // The run's result: what the wrapper settled on, or, if it came
+            // to grief at the very end, the last file it said was finished.
+            // Never a search of the folders: that also finds files that are
+            // half-written, or not from this run.
+            let finalImagePath: String? =
+                !imagePath.isEmpty && FileManager.default.fileExists(atPath: imagePath)
+                ? imagePath : latestResult()?.path
 
             let plotOnlyStdout = Self.isPlotOnlyOutput(stdout, imagePath: finalImagePath)
             var sections: [String] = []
             if !stdout.isEmpty && !plotOnlyStdout {
                 sections.append(stdout)
-            }
-            // Surface fallback-path-discovery hits to the user terminal
-            // so log.txt makes it obvious which layer recovered the
-            // preview path. Empty when no fallback was needed.
-            if !fallbackHitNote.isEmpty {
-                sections.append(fallbackHitNote)
-            }
-            // Surface the diagnostic trail when no preview path could be
-            // recovered — gives the user a chance to figure out why
-            // their render isn't surfacing in the preview panel.
-            if finalImagePath == nil {
-                sections.append(diagTrail.joined(separator: "\n"))
             }
             // Filter stderr: only include actual errors, not warnings
             if !stderr.isEmpty {
@@ -927,70 +874,14 @@ print("__CODEBENCH_LIB_STATUS__=" + json.dumps(_codebench_lib_status))
             if sections.isEmpty && finalImagePath == nil {
                 sections.append("Python executed successfully (no output).")
             }
-            return ExecutionResult(output: sections.joined(separator: "\n\n"), imagePath: finalImagePath)
+            let errors = Data(getGlobalString("__codebench_errors", globals: globals).utf8)
+            return ExecutionResult(output: sections.joined(separator: "\n\n"), imagePath: finalImagePath,
+                                   failed: getGlobalString("__codebench_failed", globals: globals) == "1",
+                                   errors: (try? JSONDecoder().decode([ScriptError].self, from: errors)) ?? [],
+                                   prompt: getGlobalString("__codebench_prompt", globals: globals))
         } catch {
-            return ExecutionResult(output: "Python tool error: \(error.localizedDescription)", imagePath: nil)
+            return ExecutionResult(output: "Python tool error: \(error.localizedDescription)", imagePath: nil, failed: true)
         }
-    }
-
-    /// Scan a blob of text for the LAST `[manim rendered] /…` marker and
-    /// return the path it carries (if the file exists on disk). Returns
-    /// "" when no usable marker is found. Used as a Swift-side fallback
-    /// when the Python wrapper's `__codebench_plot_path` global doesn't
-    /// reach us through `getGlobalString`.
-    private static func scanForLatestRenderedPath(in text: String) -> String {
-        let marker = "[manim rendered] "
-        let lines = text.components(separatedBy: "\n")
-        for line in lines.reversed() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix(marker) else { continue }
-            let candidate = String(trimmed.dropFirst(marker.count))
-                .trimmingCharacters(in: .whitespaces)
-            guard candidate.hasPrefix("/"),
-                  FileManager.default.fileExists(atPath: candidate) else { continue }
-            return candidate
-        }
-        return ""
-    }
-
-    /// Walk `dir` recursively and return the absolute path of the most
-    /// recently-modified video/image file. Used as a last-resort fallback
-    /// when neither the Python global nor the streamed stdout has yielded
-    /// a render path. Bounded to typical render outputs (mp4 / gif / png /
-    /// pdf) to avoid picking up source files or unrelated artifacts.
-    private static func mostRecentMediaFile(under dir: String,
-                                            modifiedSince: Date) -> String? {
-        let extensions: Set<String> = ["mp4", "mov", "webm", "m4v", "gif", "png", "jpg", "jpeg", "pdf"]
-        let dirURL = URL(fileURLWithPath: dir)
-        guard let enumerator = FileManager.default.enumerator(
-            at: dirURL,
-            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return nil }
-        // Reject anything older than `modifiedSince` MINUS a small grace
-        // window. Without this, a Python script that produces no media
-        // (e.g. a pywebview / requests / data-only run) silently surfaced
-        // the LAST run's manim video because the dir-scan picked it up.
-        // The grace window absorbs filesystem-mtime granularity (HFS+
-        // tracks 1 s; APFS is finer but still not always sub-frame) and
-        // any small clock skew between when execStart was captured and
-        // when the script's first write actually completed.
-        let cutoff = modifiedSince.addingTimeInterval(-1.0)
-        var best: (String, Date)?
-        for case let url as URL in enumerator {
-            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
-            guard values?.isRegularFile == true,
-                  extensions.contains(url.pathExtension.lowercased()),
-                  let modDate = values?.contentModificationDate,
-                  modDate >= cutoff else { continue }
-            // Prefer combined_scenes.mp4 / non-partial files over per-frame
-            // partials. Skip anything inside a `partial_movie_files/` subdir
-            // — those are fragments, not the final output.
-            if url.path.contains("/partial_movie_files/") { continue }
-            if let (_, prev) = best, prev >= modDate { continue }
-            best = (url.path, modDate)
-        }
-        return best?.0
     }
 
     private static func isPlotOnlyOutput(_ stdout: String, imagePath: String?) -> Bool {
@@ -1414,58 +1305,18 @@ import base64, io, os, sys, time, traceback, uuid, warnings
 warnings.filterwarnings("ignore", category=SyntaxWarning)
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
-# ── GPU rasterization (CairoMetal) ──────────────────────────────────
-# The app's GPU toggle sets OFFLINAI_MANIM_GPU_RENDER=1 when on. The
-# python-ios-lib CairoMetal shim (bundled by install-python-stdlib.sh) is
-# swapped in as a pycairo drop-in BEFORE anything imports cairo or manim,
-# so manim's per-frame fill runs on the GPU (Metal) instead of the
-# software image backend. This MUST run before `import manim` /
-# `import cairo` / `import manimpango`, hence its position at the very
-# top of the wrapper. Falls back to software cairo if the shim can't load.
-# Since python-ios-lib d55afb2, manim builds each path in one CairoMetal
-# call, frames are composited only where something was drawn, and they go
-# to the writer without a copy: ~28% less drawing time a frame at 1080p
-# and ~130 MB less peak memory at 8K. At 4K/8K the hardware encoder still
-# sets the pace, so lower FPS remains the real speed lever there.
-if os.environ.get("OFFLINAI_MANIM_GPU_RENDER", "0") == "1" and "cairo" not in sys.modules:
-    try:
-        import importlib as _importlib_cm
-        _cairo_metal = _importlib_cm.import_module("cairo_metal")
-        sys.modules["cairo"] = _cairo_metal
-        try:
-            sys.__stderr__.write("[manim] GPU rasterization: cairo_metal (Metal) active\\n")
-            sys.__stderr__.flush()
-        except Exception:
-            pass
-    except Exception as _cm_err:
-        try:
-            sys.__stderr__.write(
-                f"[manim] GPU rasterization unavailable "
-                f"({type(_cm_err).__name__}); using software cairo\\n")
-            sys.__stderr__.flush()
-        except Exception:
-            pass
-
 __codebench_stdout = ""
 __codebench_stderr = ""
 __codebench_plot_path = ""
-# Picker target — baked in as a Python literal by Swift at runtime
-# (see PythonRuntime.swift `wrapperSource = ...replacingOccurrences`).
-# This used to be `str(globals().get("__codebench_target_scene", ""))`
-# but that path was unreliable: the global was observed empty here
-# even when Swift's setGlobalString had successfully stored it,
-# under conditions that never reproduced in isolation (race between
-# the Swift main-thread property write, the dispatch queue boundary,
-# and the wrapper read). Source-baked literal removes the entire
-# cross-thread / cross-language data path.
+__codebench_failed = ""
+__codebench_prompt = ""
+# The errors it ended with, as JSON: line, column, message.
+__codebench_errors = "[]"
+_ms_stop = None
+_ms_charts = None
+# The scene chosen in the app, "" for all of them. Swift puts it in as a
+# literal: read from a global, it has been seen to arrive empty.
 _codebench_picker_target_locked = (__CODEBENCH_TARGET_SCENE_LITERAL__ or "").strip()
-try:
-    sys.__stderr__.write(
-        f"[picker] entry locked = "
-        f"{_codebench_picker_target_locked!r}\\n")
-    sys.__stderr__.flush()
-except Exception:
-    pass
 _t0 = time.time()
 # On iOS there's no real tty — sys.__stderr__ may be broken (Errno 5).
 # Use a StringIO log buffer that we can read later if needed.
@@ -1482,6 +1333,90 @@ def _log(msg):
         sys.__stderr__.flush()
     except Exception:
         pass
+
+def _ms_show_result(_path):
+    # Says that a finished file is ready to look at while the run goes on.
+    # The app reads it from here rather than searching the folders, where it
+    # would also find files that are still being written.
+    try:
+        _f = os.path.join(globals().get('__codebench_tool_dir', ''), '_latest_result.txt')
+        with open(_f + '.tmp', 'w', encoding='utf-8') as _h:
+            _h.write(_path)
+        os.replace(_f + '.tmp', _f)
+    except OSError:
+        pass
+
+# The Stop button writes _cancel_render.txt in the tool folder; the app
+# removes a stale one when it starts a run. A thread looks for it for as long
+# as the script and its renders run — a slow download, a long computation, a
+# scene, joining the videos — and raises KeyboardInterrupt in the thread that
+# runs them. That lands at the next line of Python, so only a single long C
+# call (one cairo fill at 8K, one matrix product) still has to finish first.
+class _MSStop:
+    def __init__(self, watching):
+        import threading
+        self.path = os.path.join(globals().get('__codebench_tool_dir', ''),
+                                 '_cancel_render.txt')
+        self.run_thread = threading.get_ident()
+        self.over = threading.Event()
+        self.turn = threading.Lock()
+        import ctypes
+        self.nothing = ctypes.py_object()
+        self.raise_there = ctypes.pythonapi.PyThreadState_SetAsyncExc
+        self.raise_there.argtypes = [ctypes.c_ulong, ctypes.py_object]
+        self.raise_there.restype = ctypes.c_int
+        if watching:
+            threading.Thread(target=self._watch, name='stop-watch', daemon=True).start()
+
+    def _watch(self):
+        while not self.over.wait(0.2):
+            if not os.path.exists(self.path):
+                continue
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+            # Again after a while if the run is still going: a script's bare
+            # `except:` can swallow the first one. Not sooner, because manim
+            # needs a few seconds to close the video it was writing.
+            while True:
+                with self.turn:
+                    if self.over.is_set():
+                        return
+                    self.raise_there(self.run_thread, KeyboardInterrupt)
+                if self.over.wait(15):
+                    return
+
+    def finished(self):
+        # Nothing is left to stop, or the stop has arrived. One that was
+        # raised but hasn't landed yet is taken back, so it can't end
+        # whatever this thread does next.
+        while True:
+            try:
+                self.over.set()
+                with self.turn:
+                    self.raise_there(self.run_thread, self.nothing)
+                return
+            except KeyboardInterrupt:
+                pass
+
+# Ends the run with a message. Not an Exception, so that nothing on the way
+# out takes it for a failure to carry on from.
+class _MSCannotRun(BaseException):
+    pass
+
+def _ms_failed(_error):
+    # Notes the error for the editor, and says what went wrong.
+    global __codebench_failed, __codebench_errors
+    __codebench_failed = "1"
+    try:
+        import json
+        import manimstudio_output as _o
+        __codebench_errors = json.dumps(json.loads(__codebench_errors) + [_o.place(_error)])
+        print(_o.explain(_error), end="", flush=True)
+    except Exception:
+        traceback.print_exception(_error)
+
 _log("Decoding code...")
 _offlinai_code = base64.b64decode(__codebench_code_b64.encode("utf-8")).decode("utf-8", "replace")
 _log(f"Code decoded ({len(_offlinai_code)} chars)")
@@ -1669,248 +1604,64 @@ try:
     except Exception as _e:
         _log(f"numpy failed: {_e}")
 
-    # matplotlib and plotly hooks (show() → chart file) go in when the
-    # script imports them, not up front: importing both for every run cost
-    # ~1 s, and manim scenes rarely use either. manimstudio_shell's
-    # after_import runs a hook right after its module loads (or at once if
-    # it already has); without it, fall back to importing up front.
+    # What plt.show(), fig.show() and Image.show() show goes to the preview.
+    # Their hooks go in when the script imports the library, not up front:
+    # importing matplotlib and plotly for every run cost ~1 s, and manim
+    # scenes rarely use either.
+    _ms_shown = []
+    def _ms_chart_shown(_path):
+        _ms_shown.append(_path)
+        _ms_show_result(_path)
     try:
-        from manimstudio_shell import after_import as _ms_after_import
-    except Exception:
-        _ms_after_import = None
-
-    def _ms_when_imported(_name, _hook):
-        if _ms_after_import is not None:
-            _ms_after_import(_name, _hook, key="run")
-            return
-        try:
-            import importlib as _il
-            _hook(_il.import_module(_name))
-        except Exception as _e:
-            _log(f"{_name} failed: {_e}")
-
-    # CSS patch injected into every generated plotly HTML to make the chart
-    # fill 100% of the WKWebView viewport — no fixed 420px heights, no cropped
-    # bottoms.  The `!important` wins over Plotly's inline styles, and setting
-    # html/body/wrapper to 100% gives the `.js-plotly-plot` div something to
-    # expand into.
-    __codebench_plotly_css = (
-        "<style>"
-        "html, body { margin:0 !important; padding:0 !important; width:100% !important; height:100% !important; overflow:hidden !important; background:transparent !important; }"
-        "body > div:first-child { width:100% !important; height:100% !important; }"
-        ".plotly-graph-div, .js-plotly-plot, .svg-container, .main-svg { width:100% !important; height:100% !important; }"
-        "</style>"
-        "<script>"
-        "window.addEventListener('load', function() {"
-        "  if (!window.Plotly) return;"
-        "  function _fill() {"
-        "    document.querySelectorAll('.js-plotly-plot').forEach(function(p) {"
-        "      try { Plotly.Plots.resize(p); } catch (e) {}"
-        "    });"
-        "  }"
-        "  _fill();"
-        "  setTimeout(_fill, 80); setTimeout(_fill, 300);"
-        "  window.addEventListener('resize', _fill);"
-        "  if (window.ResizeObserver) new ResizeObserver(_fill).observe(document.body);"
-        "});"
-        "</script>"
-    )
-
-    def __codebench_save_plotly_html(_fig, _path):
-        # Serialize a plotly figure as HTML that fills 100% of the viewport.
-        # Strip locked pixel dimensions and enable autosize + responsive mode.
-        try:
-            _fig.update_layout(
-                autosize=True,
-                height=None,
-                width=None,
-                margin=dict(l=40, r=20, t=40, b=40),
-            )
-        except Exception:
-            pass
-        _fig.write_html(
-            _path,
-            include_plotlyjs=True,
-            full_html=True,
-            default_width="100%",
-            default_height="100%",
-            config={"responsive": True, "displayModeBar": False},
-        )
-        # Splice our CSS/JS override into <head>
-        try:
-            with open(_path, "r", encoding="utf-8") as _f:
-                _html = _f.read()
-            if "<head>" in _html:
-                _html = _html.replace("<head>", "<head>" + __codebench_plotly_css, 1)
-            else:
-                _html = __codebench_plotly_css + _html
-            with open(_path, "w", encoding="utf-8") as _f:
-                _f.write(_html)
-        except Exception as _e:
-            _log(f"css splice failed: {_e}")
-
-    # Hook matplotlib.pyplot.show to capture chart output
-    def _ms_hook_matplotlib(_plt):
-        if not hasattr(_plt, '_show_hook'):
-            return
-        def _offlinai_mpl_show(fig_obj=None):
-            global __codebench_plot_path
-            os.makedirs(__codebench_tool_dir, exist_ok=True)
-            if fig_obj is not None and hasattr(fig_obj, 'write_html'):
-                _path = os.path.join(__codebench_tool_dir, f"chart_{uuid.uuid4().hex[:8]}.html")
-                _real_fig = getattr(fig_obj, '_fig', fig_obj)
-                __codebench_save_plotly_html(_real_fig, _path)
-                __codebench_plot_path = _path
-                _log(f"chart saved: {_path}")
-                print(f"[plot saved] {_path}")
-            else:
-                _log("show() called but no plotly figure available")
-        _plt._show_hook = _offlinai_mpl_show
-    _ms_when_imported("matplotlib.pyplot", _ms_hook_matplotlib)
-
-    # Hook plotly.graph_objects.Figure.show directly.
-    #
-    # Catches AttributeError too — plotly.graph_objects uses lazy
-    # __getattr__ to expose Figure/Scatter/etc. On an iOS build where
-    # validators or some sub-module failed to initialize, the module
-    # imports fine but accessing Figure raises AttributeError. That
-    # used to bubble up and kill every script run (even ones that
-    # don't touch plotly). Now we just skip the hook installation.
-    def _ms_hook_plotly(_pgo):
-      try:
-        _Figure = getattr(_pgo, "Figure", None)
-        if _Figure is None:
-            _log("plotly loaded but Figure missing (iOS-stubbed build); skipping hook")
-        else:
-            _log("plotly OK")
-            def _offlinai_plotly_show(self, *args, **kwargs):
-                global __codebench_plot_path
-                os.makedirs(__codebench_tool_dir, exist_ok=True)
-                _path = os.path.join(__codebench_tool_dir, f"chart_{uuid.uuid4().hex[:8]}.html")
-                # Clean numpy arrays for JSON serialization
-                try:
-                    import numpy as _npx
-                    for trace in self.data:
-                        for attr in ['x', 'y', 'z']:
-                            val = getattr(trace, attr, None)
-                            if val is not None and hasattr(val, 'tolist'):
-                                arr = _npx.asarray(val, dtype=float).ravel()
-                                trace[attr] = [None if not _npx.isfinite(v) else float(v) for v in arr]
-                except Exception:
-                    pass
-                __codebench_save_plotly_html(self, _path)
-                __codebench_plot_path = _path
-                _log(f"plotly chart saved: {_path}")
-                print(f"[plot saved] {_path}")
-            _Figure.show = _offlinai_plotly_show
-      except (ImportError, AttributeError) as _plotly_hook_err:
-        _log(f"plotly hook skipped: {type(_plotly_hook_err).__name__}: {_plotly_hook_err}")
-      except Exception as _plotly_hook_err:
-        _log(f"plotly hook crashed ({type(_plotly_hook_err).__name__}): skipping")
-    _ms_when_imported("plotly.graph_objects", _ms_hook_plotly)
-
-    # Set up fontconfig BEFORE importing manim, so manimpango's
-    # __init__.py (triggered transitively by `import manim`) sees
-    # FONTCONFIG_FILE and takes the native-Pango path. Native Pango
-    # has FreeType linked and handles per-character font fallback for
-    # CJK text; the pycairo fallback in this iOS build has no font
-    # backend and can only draw basic Latin, so Chinese text is
-    # invisible unless we get onto the native path.
-    #
-    # The actual font registration (manimpango.register_font) happens
-    # AFTER import, which is fine — fontconfig is already set up and
-    # Pango re-scans its app-font list on each layout call.
-    try:
-        _bundle_root = None
-        for _p in sys.path:
-            if _p.endswith(".app") or ".app/" in _p:
-                _bundle_root = (_p.split(".app/", 1)[0] + ".app") if ".app/" in _p else _p
-                break
-        _font_dir = None
-        if _bundle_root:
-            # Probe known font subdirs and the bundle root (synced-folder
-            # flattening puts the .otf files straight under <App>.app/).
-            for _rel in ("katex/fonts", "Frameworks/katex/fonts",
-                         "KaTeX/fonts", "Frameworks/KaTeX/fonts",
-                         ""):
-                _cand_dir = os.path.join(_bundle_root, _rel) if _rel else _bundle_root
-                if os.path.isdir(_cand_dir) and (
-                    os.path.exists(os.path.join(_cand_dir, "NotoSansJP-Regular.otf"))
-                    or os.path.exists(os.path.join(_cand_dir, "KaTeX_Main-Regular.ttf"))
-                    # The KaTeX faces are .woff2 (unusable by Pango); these
-                    # Noto .ttf files are what actually make the dir useful.
-                    or os.path.exists(os.path.join(_cand_dir, "NotoSans-Regular.ttf"))
-                    or os.path.exists(os.path.join(_cand_dir, "NotoSansMath-Regular.ttf"))
-                ):
-                    _font_dir = _cand_dir
-                    break
-        if _font_dir:
-            # Walk every bundled Noto Sans CJK we can find and append it
-            # to the <prefer> chain. Without SC, Simplified-Chinese glyphs
-            # render as empty; without KR, Hangul does the same.
-            _cjk_labels_pre = []
-            for _lbl, _fname in (
-                ("Noto Sans SC", "NotoSansSC-Regular.otf"),
-                ("Noto Sans JP", "NotoSansJP-Regular.otf"),
-                ("Noto Sans KR", "NotoSansKR-Regular.otf"),
-            ):
-                if os.path.exists(os.path.join(_font_dir, _fname)):
-                    _cjk_labels_pre.append(_lbl)
-            _fc_file_pre = os.path.join(__codebench_tool_dir, "fonts.conf")
-            _prefer_pre = ("<family>Noto Sans</family>"
-                           "<family>Noto Sans Math</family>"
-                           "<family>KaTeX_Main</family>") + "".join(
-                f"<family>{_lbl}</family>" for _lbl in _cjk_labels_pre
-            )
-            _fc_lines_pre = [
-                "<fontconfig>",
-                "  <dir>" + _font_dir + "</dir>",
-                "  <cachedir>" + __codebench_tool_dir + "/fontcache</cachedir>",
-                "  <alias><family>serif</family><prefer>" + _prefer_pre + "</prefer></alias>",
-                "  <alias><family>sans-serif</family><prefer>" + _prefer_pre + "</prefer></alias>",
-                "  <alias><family>sans</family><prefer>" + _prefer_pre + "</prefer></alias>",
-                "  <alias><family>monospace</family><prefer>" + _prefer_pre + "</prefer></alias>",
-                "  <alias><family>Times</family><prefer>" + _prefer_pre + "</prefer></alias>",
-                "</fontconfig>",
-                "",
-            ]
-            os.makedirs(f"{__codebench_tool_dir}/fontcache", exist_ok=True)
-            with open(_fc_file_pre, "w") as _fcf_pre:
-                _fcf_pre.write(chr(10).join(_fc_lines_pre))
-            os.environ["FONTCONFIG_FILE"] = _fc_file_pre
-            os.environ["FONTCONFIG_PATH"] = __codebench_tool_dir
-            _log(f"[manim-font] fontconfig pre-wired: {_fc_file_pre}")
-    except Exception as _fc_pre_err:
-        _log(f"[manim-font] pre-import fontconfig setup failed: {_fc_pre_err}")
+        import manimstudio_charts as _ms_charts
+        _ms_charts.install()
+        _ms_charts.preview = _ms_chart_shown
+    except Exception as _e:
+        _ms_charts = None
+        _log(f"charts can't be shown: {type(_e).__name__}: {_e}")
 
     # Configure manim for iOS (if available)
     try:
         import manim
-        _manim_run_id = uuid.uuid4().hex[:8]
-        _manim_media = os.path.join(__codebench_tool_dir, f"manim_{_manim_run_id}")
-        # Prune stale per-run media dirs from EARLIER renders before
-        # creating this run's dir. Each render leaves a manim_<uuid>/ tree
-        # behind; without cleanup the Documents/ToolOutputs dir-scan
-        # fallback walks every prior run and gets slower each time. Best
-        # effort and silent — never delete the current run's dir.
-        try:
-            import shutil as _shutil_prune
-            for _old in os.listdir(__codebench_tool_dir):
-                if not _old.startswith("manim_"):
-                    continue
-                _old_path = os.path.join(__codebench_tool_dir, _old)
-                if _old_path == _manim_media:
-                    continue
-                if os.path.isdir(_old_path):
-                    _shutil_prune.rmtree(_old_path, ignore_errors=True)
-        except Exception:
-            pass
+        import manimstudio_output as _ms_output
+        # The interpreter lives as long as the app, so one script's
+        # config.background_color or Text.set_default(...) would still apply
+        # to the next. Put manim's settings back to what they were before any
+        # script ran; the app's own are applied below. (manimstudio_shell
+        # notes them as manim is imported.)
+        if not hasattr(manim, '_ms_session'):
+            manim._ms_session = _ms_output.Session(manim)
+        import manimstudio_gpu as _ms_gpu
+        _ms_gpu.install(manim)
+        _ms_gpu.new_render()
+        if manim._ms_session.user == 'terminal':
+            raise _MSCannotRun(
+                "[manim] the terminal's manim command is still running. Wait for "
+                "it to finish, or press Ctrl-C there, then render again.")
+        manim._ms_session.user = 'app'
+        manim._ms_session.restore()
+        # Every run writes to a folder of its own. Earlier results stay until
+        # the user deletes them; previews are named apart so that the app can
+        # drop old ones (RenderOutputs.tidy).
+        _ms_preview = globals().get('__codebench_is_preview', '0') == '1'
+        _manim_media = os.path.join(
+            __codebench_tool_dir,
+            ('preview_' if _ms_preview else 'manim_') + uuid.uuid4().hex[:8])
         os.makedirs(_manim_media, exist_ok=True)
         manim.config.media_dir = _manim_media
+        # ImageMobject("photo.png"), SVGMobject and add_sound find what the
+        # Assets tab holds by its name alone.
+        manim.config.assets_dir = os.path.join(
+            os.path.dirname(__codebench_tool_dir), 'Assets')
         manim.config.renderer = "cairo"
-        manim.config.format = "mp4"
-        manim.config.write_to_movie = True
-        manim.config.save_last_frame = False
+        # manim reads the format, the size and the frame rate when a scene is
+        # made, not when it is rendered, so they are set here, before the
+        # script runs. "auto" writes an mp4, a .mov when the background is
+        # transparent (a video with an alpha channel), and a PNG for a scene
+        # that has no animations. GIF and HTML are made from the finished mp4.
+        _ms_format = (globals().get('__codebench_manim_format', 'mp4') or 'mp4').lower()
+        manim.config.format = "auto"
+        manim.config.transparent = (_ms_format == 'mov')
         manim.config.preview = False
         manim.config.show_in_file_browser = False
         manim.config.disable_caching = True
@@ -1996,156 +1747,58 @@ try:
         _mfps = int(globals().get('__codebench_manim_fps', '0') or '0')
         _cb_apply_quality(manim.config, _mq, _mfps)
         _log(f"manim quality idx={_mq} res={manim.config.pixel_width}x{manim.config.pixel_height} fps={manim.config.frame_rate}")
+        _ms_app_size = (int(manim.config.pixel_width), int(manim.config.pixel_height),
+                        float(manim.config.frame_rate))
 
-        # iOS: Pango segfaults in cairo_scaled_font_glyph_extents when the
-        # fallback font ("Times 9.999") can't be resolved via fontconfig.
-        # iOS has no system fonts.conf, so we generate a minimal one at
-        # runtime pointing at our bundled katex/fonts/ directory, set
-        # FONTCONFIG_FILE before Pango/manim touch anything, and ALSO call
-        # manimpango.register_font() as a belt-and-braces measure.
-        try:
-            _bundle_root = None
-            for _p in sys.path:
-                if _p.endswith(".app") or ".app/" in _p:
-                    _bundle_root = (_p.split(".app/", 1)[0] + ".app") if ".app/" in _p else _p
-                    break
-            _log(f"[manim-font] bundle_root={_bundle_root}")
-            _font_dir = None
-            _font_path = None
-            # All three Noto Sans CJK subset fonts the bundle may contain.
-            # SC is required for Simplified Chinese; JP carries kana +
-            # Japanese-only kanji; KR carries Hangul. We register every
-            # one that's actually present so the build is forgiving if a
-            # particular .otf is missing.
-            _cjk_fonts = []  # list of (family_name_for_log, full_path)
-            if _bundle_root:
-                # Probe both subdir layouts and the flat bundle root —
-                # Xcode's synchronized-folder mode can put KaTeX/fonts/*
-                # at either location depending on group setup.
-                # Sentinel: only use a dir that has KaTeX_Main-Regular.ttf
-                # so we skip empty katex/fonts/ scaffolding.
-                for _rel in ("katex/fonts", "Frameworks/katex/fonts",
-                             "KaTeX/fonts", "Frameworks/KaTeX/fonts",
-                             ""):
-                    _cand_dir = os.path.join(_bundle_root, _rel) if _rel else _bundle_root
-                    if not os.path.isdir(_cand_dir):
-                        continue
-                    # Accept any loadable .ttf — KaTeX ships .woff2 only,
-                    # so keying solely on KaTeX_Main-Regular.ttf skipped the
-                    # real font dir entirely.
-                    _ttf = None
-                    for _sentinel in ("KaTeX_Main-Regular.ttf",
-                                      "NotoSans-Regular.ttf",
-                                      "NotoSansMath-Regular.ttf"):
-                        _c = os.path.join(_cand_dir, _sentinel)
-                        if os.path.exists(_c):
-                            _ttf = _c
-                            break
-                    if _ttf is None:
-                        continue
-                    _font_dir = _cand_dir
-                    _font_path = _ttf
-                    for _label, _fname in (
-                        ("Noto Sans SC", "NotoSansSC-Regular.otf"),
-                        ("Noto Sans JP", "NotoSansJP-Regular.otf"),
-                        ("Noto Sans KR", "NotoSansKR-Regular.otf"),
-                    ):
-                        _p = os.path.join(_cand_dir, _fname)
-                        if os.path.exists(_p):
-                            _cjk_fonts.append((_label, _p))
-                    break
-            _log(f"[manim-font] font_dir={_font_dir} latin={_font_path}")
-            for _lbl, _p in _cjk_fonts:
-                _log(f"[manim-font] cjk={_lbl} -> {_p}")
-            # Keep _cjk_font_path defined for back-compat with later log lines.
-            _cjk_font_path = _cjk_fonts[0][1] if _cjk_fonts else None
+        _ms_app_frame = (float(manim.config.frame_width), float(manim.config.frame_height))
+        _ms_settled = None
 
-            if _font_dir:
-                # Write a fonts.conf that maps Pango's default families to
-                # KaTeX_Main (Latin coverage), with every bundled Noto Sans
-                # CJK as fallback. Fontconfig walks the <prefer> list in
-                # order and picks the first family that has the glyph.
-                # SC → JP → KR ordering gives the cheapest match for
-                # unified-Han codepoints (most common script first).
-                _fc_file = os.path.join(__codebench_tool_dir, "fonts.conf")
-                _prefer = ("<family>Noto Sans</family>"
-                           "<family>Noto Sans Math</family>"
-                           "<family>KaTeX_Main</family>")
-                for _lbl, _ in _cjk_fonts:
-                    _prefer += f"<family>{_lbl}</family>"
-                _lines = [
-                    "<fontconfig>",
-                    "  <dir>" + _font_dir + "</dir>",
-                    "  <cachedir>" + __codebench_tool_dir + "/fontcache</cachedir>",
-                    "  <alias><family>serif</family><prefer>" + _prefer + "</prefer></alias>",
-                    "  <alias><family>sans-serif</family><prefer>" + _prefer + "</prefer></alias>",
-                    "  <alias><family>sans</family><prefer>" + _prefer + "</prefer></alias>",
-                    "  <alias><family>monospace</family><prefer>" + _prefer + "</prefer></alias>",
-                    "  <alias><family>Times</family><prefer>" + _prefer + "</prefer></alias>",
-                    "</fontconfig>",
-                    "",
-                ]
-                _fc_content = chr(10).join(_lines)
-                os.makedirs(f"{__codebench_tool_dir}/fontcache", exist_ok=True)
-                with open(_fc_file, "w") as _fcf:
-                    _fcf.write(_fc_content)
-                os.environ["FONTCONFIG_FILE"] = _fc_file
-                os.environ["FONTCONFIG_PATH"] = __codebench_tool_dir
-                _log(f"[manim-font] wrote {_fc_file}")
+        def _ms_settle_config():
+            # Called as each scene is made. A script's own size or frame rate
+            # (a 1080x1920 short, say) wins over the Quality setting, as it
+            # does on a desktop. A Preview takes the script's shape but not
+            # its size: it is meant to be quick.
+            global _ms_format, _ms_settled
+            _cfg = manim.config
+            if str(_cfg.format or '').lower() == 'gif':
+                # manim's own GIF is full size and holds every frame in
+                # memory at once. The app's is made from the finished video.
+                _cfg.format = "auto"
+                if not _ms_preview:
+                    _ms_format = 'gif'
+            _w, _h, _fps = int(_cfg.pixel_width), int(_cfg.pixel_height), float(_cfg.frame_rate)
+            _aw, _ah, _afps = _ms_app_size
+            if (_w, _h, _fps) in (_ms_app_size, _ms_settled):
+                return
+            _nw, _nh, _nfps = _w, _h, _fps
+            if _ms_preview:
+                _k = min(1.0, min(_aw, _ah) / max(min(_w, _h), 1))
+                _nw, _nh, _nfps = _w * _k, _h * _k, min(_fps, _afps)
+            # Even sizes only: the video formats store colour at half size.
+            _cfg.pixel_width = max(int(round(_nw / 2)) * 2, 2)
+            _cfg.pixel_height = max(int(round(_nh / 2)) * 2, 2)
+            _cfg.frame_rate = _nfps
+            if ((_w, _h) != (_aw, _ah)
+                    and (float(_cfg.frame_width), float(_cfg.frame_height)) == _ms_app_frame):
+                # Only the pixels were set: the frame goes back from the one
+                # for the app's size to manim's own, which the camera fits to
+                # the new shape.
+                _cfg.frame_height = 8.0
+                _cfg.frame_width = 8.0 * 16 / 9
+            _ms_settled = (int(_cfg.pixel_width), int(_cfg.pixel_height), float(_cfg.frame_rate))
+            print(f"[manim] this script sets its own size, {_w}×{_h} at {_fps:g} fps; "
+                  + (f"previewing it at {_cfg.pixel_width}×{_cfg.pixel_height}, {_nfps:g} fps"
+                     if _ms_preview else
+                     f"using that instead of the app's {_aw}×{_ah} at {_afps:g} fps"),
+                  flush=True)
 
-            # Register both fonts with manimpango via direct path. The
-            # Latin one keeps rendering LaTeX math and English text;
-            # the CJK one lets `Text("中文")` find glyphs via fontconfig's
-            # <prefer> fallback chain (or direct select_font_face in
-            # the pycairo compat path, which picks it by family name).
-            try:
-                import manimpango as _mp
-                if _font_path and hasattr(_mp, "register_font"):
-                    _ok = _mp.register_font(_font_path)
-                    _log(f"[manim-font] register_font latin = {_ok}")
-                # Register EVERY available CJK font, not just the first.
-                # The manimpango fontTools-shim path picks per-glyph from
-                # registered fonts — if NotoSansSC isn't registered,
-                # Simplified-Chinese glyphs render as empty (or fall back
-                # to Japanese kanji shapes when the codepoint happens to
-                # be in the unified-Han subset). Registering SC + JP + KR
-                # gives complete coverage for the full CJK block.
-                if hasattr(_mp, "register_font"):
-                    for _lbl, _p in _cjk_fonts:
-                        _okc = _mp.register_font(_p)
-                        _log(f"[manim-font] register_font {_lbl} = {_okc}")
-                manim.config.font = "KaTeX_Main"
-            except BaseException as _e2:
-                _log(f"[manim-font] manimpango.register_font failed: {_e2}")
-        except BaseException as _fe:
-            import traceback as _tb
-            _log(f"[manim-font] font setup crashed: {type(_fe).__name__}: {_fe}")
-            _tb.print_exc()
-
-        # Monkey-patch to capture frames → animated GIF (since ffmpeg unavailable)
+        # Render through the app: progress, Stop, the encoder's fallback and
+        # the chosen output format. Installed once per launch; the functions
+        # read this run's settings from the globals each time.
         if not getattr(manim.Scene, '_offlinai_patched', False):
             _orig_render = manim.Scene.render
-            # Also patch write_frame to collect frames for GIF.
             from manim.scene.scene_file_writer import SceneFileWriter
             _orig_write_frame = SceneFileWriter.write_frame
-            _collected_frames = []  # shared frame buffer
-
-            # Frame capture is GATED + CAPPED. Holding every rendered frame
-            # as a full-resolution PIL image is the dominant memory cost of
-            # a render — a 720p scene with a few hundred frames retains
-            # hundreds of MB until the render finishes, which jetsam-kills
-            # the app on iPad (the device has a much smaller RAM ceiling
-            # than the Simulator, so it only crashes on-device). Those
-            # frames are ONLY ever used to assemble a GIF, so:
-            #   • _collect_enabled[0] is set True by the render patch ONLY
-            #     when the chosen format is gif — mp4/html collect nothing.
-            #   • even for gif we cap to _MAX_COLLECT downsampled frames so
-            #     a long scene can't blow memory (the gif assembler samples
-            #     to ~80 frames at 480px anyway, so capping here is lossless
-            #     for the final gif).
-            _collect_enabled = [False]
-            _MAX_COLLECT = 240
-            _GIF_MAX_W = 480
 
             # Progress for iOS's background-task indicator. While a render
             # runs the app reads this file (BackgroundTaskGuard.swift) and
@@ -2226,16 +1879,6 @@ try:
                 _progress['joined'] = int(_n)
                 _progress_write()
 
-            def _ms_check_cancel():
-                _cp = os.path.join(globals().get('__codebench_tool_dir', ''),
-                                   '_cancel_render.txt')
-                if _cp and os.path.exists(_cp):
-                    try:
-                        os.remove(_cp)
-                    except OSError:
-                        pass
-                    raise KeyboardInterrupt("render stopped by user")
-
             try:
                 import manimstudio_encoder as _ms_encoder
                 from manim.utils.ios_encoder import settings as _ms_enc_settings
@@ -2243,7 +1886,6 @@ try:
                     SceneFileWriter,
                     hardware_codec=_ms_enc_settings.codec_for,
                     on_phase=lambda _phase: _progress_phase(_phase),
-                    check_cancel=_ms_check_cancel,
                     on_progress=_progress_joined)
             except Exception as _mse:
                 print(f"[manim] encoder fallback unavailable: "
@@ -2280,8 +1922,8 @@ try:
             # python-ios-lib draws MathTex / Tex as vector glyphs: pdflatex in
             # busytex (about 2 s a formula), then the PDF's outlines as an SVG.
             # Its own cache lives in this process and points at the SVG in the
-            # render's media folder, which the next render deletes, so every
-            # render typeset every formula again. Keep each vector SVG in
+            # render's media folder, which is cleared when the render is over,
+            # so every render typeset every formula again. Keep each vector SVG in
             # Caches, keyed by the exact document compiled, so a re-render or a
             # later launch reuses it (as MathCache does for the picture path).
             # Only formulas that came out as vectors are kept; a fallback is
@@ -2383,185 +2025,99 @@ try:
             SceneFileWriter.finish = _finish_with_progress
 
             def _capture_write_frame(self_fw, frame_or_renderer, num_frames=1):
-                # Cooperative Stop: the app writes _cancel_render.txt into
-                # the tool dir when the user taps the red Stop button. We
-                # check it once per frame and raise KeyboardInterrupt so the
-                # render aborts at the next frame boundary — reliable even
-                # when PyErr_SetInterrupt can't reach this thread / is stuck
-                # behind a long C call.
-                _cp = os.path.join(globals().get('__codebench_tool_dir', ''),
-                                   '_cancel_render.txt')
-                if _cp and os.path.exists(_cp):
-                    try:
-                        os.remove(_cp)
-                    except OSError:
-                        pass
-                    raise KeyboardInterrupt("render stopped by user")
                 _enc_err = getattr(self_fw, '_ms_encoder_error', None)
                 if _enc_err:
                     raise RuntimeError(f"the video encoder stopped: {_enc_err}")
                 _progress_frames(self_fw, num_frames)
-                # Collect a downsized RGB copy for the GIF path only.
-                if _collect_enabled[0] and len(_collected_frames) < _MAX_COLLECT:
-                    try:
-                        if isinstance(frame_or_renderer, np.ndarray):
-                            frame = frame_or_renderer
-                        elif hasattr(frame_or_renderer, 'get_frame'):
-                            frame = frame_or_renderer.get_frame()
-                        else:
-                            frame = None
-                        if frame is not None and frame.size > 0:
-                            from PIL import Image as _PILImage
-                            if frame.shape[-1] == 4:
-                                img = _PILImage.fromarray(frame, 'RGBA').convert('RGB')
-                            else:
-                                img = _PILImage.fromarray(frame, 'RGB')
-                            # Downsample at capture time so we never hold
-                            # full-res frames in memory.
-                            if img.width > _GIF_MAX_W:
-                                _r = _GIF_MAX_W / img.width
-                                img = img.resize((_GIF_MAX_W, int(img.height * _r)),
-                                                 _PILImage.LANCZOS)
-                            _collected_frames.append(img)
-                    except Exception:
-                        pass
-                # First frame of the run: hand the writer to the watchdog so
-                # it can release the queue if Stop arrives while we are
-                # blocked in queue.put below.
-                _install_cancel_watchdog(self_fw)
-                # Always run the original so the real mp4 still gets written.
-                try:
-                    _orig_write_frame(self_fw, frame_or_renderer, num_frames)
-                except Exception:
-                    pass
+                # Its errors end the render: manim raises here when the video
+                # encoder has stopped or makes no progress.
+                _orig_write_frame(self_fw, frame_or_renderer, num_frames)
 
             SceneFileWriter.write_frame = _capture_write_frame
 
-            # Stop has to survive a renderer blocked in queue.put().
-            #
-            # write_frame() checks the cancel sentinel and raises, which is
-            # enough while it returns promptly. It no longer does: the frame
-            # queue is bounded (2 slots at 8K), so a renderer that outpaces
-            # the encoder parks inside queue.put and the check cannot run
-            # again until the encoder drains — which at 8K is tens of
-            # seconds, and is exactly when someone reaches for Stop.
-            #
-            # This watchdog polls the sentinel off the render thread and
-            # drains the queue, which releases the blocked put immediately.
-            # The renderer then returns into write_frame, sees the sentinel
-            # still there, and raises. Dropping queued frames is safe: the
-            # render is being abandoned.
-            _cancel_fw = [None]
-            _cancel_watch_started = [False]
-            _cancel_render_tid = [None]
-            # Bumped once per scene.render(). A watchdog exits when it sees
-            # a generation other than its own, so each render has exactly
-            # one live watcher and a stopped render's thread never lingers
-            # to fire on the next one.
-            _cancel_gen = [0]
+            def _ms_in_terminal():
+                # The terminal's manim command shares this interpreter. Its
+                # renders are its own: they keep the options typed there and
+                # have nothing to do with the app's buttons.
+                import threading
+                return threading.current_thread().name == 'codebench-repl'
 
-            def _install_cancel_watchdog(fw=None):
-                # Called twice per scene: from Scene.render *before*
-                # construct() runs, and again from the first write_frame
-                # once a file writer exists. Only the first starts a thread.
-                if fw is not None:
-                    _cancel_fw[0] = fw
-                if _cancel_watch_started[0]:
-                    return
-                _cancel_watch_started[0] = True
-                import threading as _cw_thr, time as _cw_time, ctypes as _cw_ct
-                # Whoever called us IS the render thread — both call sites
-                # run on it.
-                _cancel_render_tid[0] = _cw_thr.get_ident()
-                _my_gen = _cancel_gen[0]
+            _orig_scene_init = manim.Scene.__init__
 
-                def _watch():
-                    _cp = os.path.join(globals().get('__codebench_tool_dir', ''),
-                                       '_cancel_render.txt')
-                    while True:
-                        _cw_time.sleep(0.2)
-                        if _cancel_gen[0] != _my_gen:
-                            return          # superseded by a newer render
-                        if not _cp or not os.path.exists(_cp):
-                            continue
-                        # 1. Release a renderer parked in the bounded frame
-                        #    queue. While blocked in queue.put it cannot
-                        #    reach any check at all, so this comes first.
-                        _fw = _cancel_fw[0]
-                        if _fw is not None:
-                            try:
-                                _q = getattr(_fw, 'queue', None)
-                                if _q is not None:
-                                    _drained = 0
-                                    while True:
-                                        try:
-                                            _q.get_nowait()
-                                            _drained += 1
-                                        except Exception:
-                                            break
-                                    print(f"[stop] released the frame queue "
-                                          f"({_drained} frame(s) dropped)", flush=True)
-                            except Exception as _we:
-                                print(f"[stop] queue release failed: "
-                                      f"{type(_we).__name__}: {_we}", flush=True)
-                        # 2. Raise KeyboardInterrupt IN the render thread.
-                        #    write_frame's own check only fires at a frame
-                        #    boundary, which is no help during a long
-                        #    preamble (a download, a TSNE fit), between
-                        #    animations, or in the final concat — all of
-                        #    which are exactly when people reach for Stop.
-                        #    This lands the moment that thread next runs
-                        #    bytecode, so only a single long C call (one
-                        #    cairo fill, one BLAS op) still has to finish.
-                        _tid = _cancel_render_tid[0]
-                        if _tid is not None:
-                            try:
-                                _f = _cw_ct.pythonapi.PyThreadState_SetAsyncExc
-                                _f.argtypes = [_cw_ct.c_ulong, _cw_ct.py_object]
-                                _f.restype = _cw_ct.c_int
-                                _n = _f(_cw_ct.c_ulong(_tid),
-                                        _cw_ct.py_object(KeyboardInterrupt))
-                                if _n > 1:
-                                    # Hit more than one thread state — must
-                                    # be undone or the interpreter is left
-                                    # in an inconsistent state.
-                                    _f(_cw_ct.c_ulong(_tid), _cw_ct.py_object())
-                                    print("[stop] async interrupt over-applied, "
-                                          "reverted", flush=True)
-                                else:
-                                    print(f"[stop] interrupt delivered to the "
-                                          f"render thread ({_n})", flush=True)
-                            except Exception as _ae:
-                                print(f"[stop] async interrupt failed: "
-                                      f"{type(_ae).__name__}: {_ae}", flush=True)
-                        return
+            def _ms_scene_init(self, *args, **kwargs):
+                if not _ms_in_terminal():
+                    _ms_settle_config()
+                _orig_scene_init(self, *args, **kwargs)
 
-                _t = _cw_thr.Thread(target=_watch, daemon=True)
-                _t.start()
+            import functools as _ms_functools
+            manim.Scene.__init__ = _ms_functools.wraps(_orig_scene_init)(_ms_scene_init)
+
+            # True while the app renders the script's scenes itself; it then
+            # makes the GIF or web page from the result of all of them.
+            _ms_app_renders = [False]
+
+            def _ms_scene_result(_scene):
+                # What manim wrote for the scene: the video, or the picture of
+                # a scene without animations. None if there is neither.
+                _plan = _scene.renderer.file_writer.output_plan
+                for _p in (_plan.primary_artifact, _plan.fallback_image):
+                    if _p and os.path.isfile(_p) and os.path.getsize(_p) > 0:
+                        return str(_p)
+                _dir = _plan.image_sequence_dir
+                if _dir and os.path.isdir(_dir):
+                    _pngs = sorted(_n for _n in os.listdir(_dir) if _n.endswith('.png'))
+                    if _pngs:
+                        return os.path.join(_dir, _pngs[-1])
+                return None
+
+            def _ms_make_playable(_paths):
+                # manim writes transparent video in an encoding no iPad or
+                # iPhone can play; this makes it one they can.
+                _progress_phase('finishing')
+                try:
+                    import manimstudio_encoder as _me
+                    from manim.scene.scene_file_writer import to_av_frame_rate as _rate
+                    for _p in _paths:
+                        _ms_output.make_playable(
+                            _p, rate=_rate(manim.config.frame_rate),
+                            options=_me.hardware_options('hevc_videotoolbox'),
+                            on_progress=_progress_joined)
+                except Exception as _ce:
+                    print(f"[manim] this device can't encode a transparent video of "
+                          f"{manim.config.pixel_width}×{manim.config.pixel_height} "
+                          f"({type(_ce).__name__}: {_ce}). It stays a QuickTime "
+                          f"Animation file: video editors on a computer open it, "
+                          f"this device can't play it.", flush=True)
+
+            def _ms_in_chosen_format(_path, _title):
+                # The Output format menu's GIF and HTML, from a finished video.
+                if _ms_format not in ('gif', 'html') or not _path.endswith('.mp4'):
+                    return _path
+                _progress_phase('finishing')
+                _new = os.path.splitext(_path)[0] + '.' + _ms_format
+                try:
+                    if _ms_format == 'gif':
+                        print("[manim] making the GIF…", flush=True)
+                        _gw, _gh, _gn = _ms_output.make_gif(
+                            _path, _new, fps=float(manim.config.frame_rate),
+                            on_progress=_progress_joined)
+                        print(f"[manim] GIF: {_gw}×{_gh}, {_gn} pictures, "
+                              f"{os.path.getsize(_new) / 1e6:.1f} MB", flush=True)
+                    else:
+                        print("[manim] making the web page…", flush=True)
+                        _ms_output.make_html(_path, _new, _title)
+                except Exception as _ce:
+                    print(f"[manim] couldn't make the {_ms_format.upper()} "
+                          f"({type(_ce).__name__}: {_ce}); here is the video instead",
+                          flush=True)
+                    return _path
+                return _new
 
             def _offlinai_manim_render(self, *args, **kwargs):
                 global __codebench_plot_path
+                if _ms_in_terminal():
+                    return _orig_render(self, *args, **kwargs)
                 import manim as _m
-                _m.config.renderer = "cairo"
-                # Output format chosen by the user (Swift passes
-                # __codebench_manim_format; defaults to mp4). All formats
-                # render through the H.264 movie pipeline first:
-                #   mp4  — used directly
-                #   gif  — assembled from captured frames below
-                #   html — the mp4 is base64-embedded into a standalone
-                #          .html file below
-                _fmt = (globals().get('__codebench_manim_format', 'mp4') or 'mp4').lower()
-                # mov = transparent export. manim's `transparent` setter
-                # switches movie_file_extension to .mov, png_mode to RGBA and
-                # background_opacity to 0, so the writer emits qtrle with a
-                # real alpha channel (the bundled ffmpeg has the qtrle codec).
-                # Everything downstream reads file_writer.movie_file_path, so
-                # the .mov flows through the existing paths unchanged.
-                if _fmt == 'mov':
-                    _m.config.format = "mov"
-                    _m.config.transparent = True
-                else:
-                    _m.config.format = "mp4"
 
                 # Apply the Encoding controls through the library's own
                 # settings object.
@@ -2574,6 +2130,15 @@ try:
                 try:
                     from manim.utils.ios_encoder import settings as _ios_settings
                     _c = (globals().get('__codebench_video_codec', 'auto') or 'auto').lower()
+                    # An encoder that can't take this size is passed over, as
+                    # Controls says. In the background none can be asked.
+                    from manim.utils import ios_encoder as _enc
+                    _size = (_m.config.pixel_width, _m.config.pixel_height)
+                    if _ms_gpu.in_front() and (
+                            (_c == 'h264' and not _enc.hardware_h264_available(*_size))
+                            or (_c == 'hevc' and not _enc.hardware_hevc_available(*_size))
+                            or (_c == 'mpeg4' and max(_size) > 8190)):
+                        _c = 'auto'
                     _ios_settings.video_codec = {
                         'h264':  'h264_videotoolbox',
                         'hevc':  'hevc_videotoolbox',
@@ -2586,7 +2151,7 @@ try:
                         _ios_settings.frame_queue_budget_mb = _qb
                     _shown = (_ios_settings.frame_queue_frames
                               if _ios_settings.frame_queue_frames is not None else 'auto')
-                    print(f"[manim] render settings: "
+                    print(f"[manim-debug] render settings: "
                           f"codec={_ios_settings.video_codec or 'auto'} "
                           f"queue_frames={_shown} "
                           f"budget={_ios_settings.frame_queue_budget_mb}MB", flush=True)
@@ -2594,308 +2159,32 @@ try:
                     print(f"[manim] render settings unavailable: "
                           f"{type(_se).__name__}: {_se}", flush=True)
 
-
-                _m.config.write_to_movie = True
-                _m.config.save_last_frame = False
-                _m.config.preview = False
-                _m.config.disable_caching = True
-                # Log Pango status. `_pango_available` is set by our shim's
-                # __init__.py; stock manimpango doesn't expose it, so default
-                # to True (stock => always native).
-                import manimpango as _mp
-                _pango_ok = getattr(_mp, "_pango_available", True)
-                if _pango_ok:
-                    print("[manim] Pango: native rendering available")
-                else:
-                    print(f"[manim] Pango: pycairo compatibility mode ({getattr(_mp, '_pango_error', 'unknown')})")
-
-                # iOS-specific: Pango falls back to 'Times 9.999' when no
-                # font is available; on iOS fontconfig can't find Times,
-                # so pango_layout returns NULL scaled_font and the render
-                # segfaults. Register our bundled KaTeX_Main-Regular.ttf
-                # and make it manim's default font to avoid the crash.
-                try:
-                    import os as _os_f, sys as _sys_f
-                    _bundle_root = None
-                    for _p in _sys_f.path:
-                        if _p.endswith(".app") or ".app/" in _p:
-                            _bundle_root = (_p.split(".app/", 1)[0] + ".app") if ".app/" in _p else _p
-                            break
-                    _font_path = None
-                    _font_family = None
-                    _extra_font_paths = []
-                    _cjk_font_path = None
-                    if _bundle_root:
-                        # The bundled folder is "KaTeX/fonts" (capital K),
-                        # not lowercase "katex/fonts" — the lowercase entries
-                        # below remain only as defensive fallbacks for older
-                        # bundle layouts. List capital-K paths first so the
-                        # actual bundled file is picked on the first hit.
-                        # KaTeX's own faces ship as .woff2, which Pango
-                        # CANNOT load, and they're keyed to LaTeX command
-                        # slots rather than Unicode codepoints — so a bare
-                        # Text("R") double-struck or a subscript digit drew
-                        # nothing and this probe found no .ttf at all
-                        # ("WARN: no bundled font found"). Prefer the Noto
-                        # Unicode faces: NotoSans carries the sub/superscript
-                        # digits, NotoSansMath the math alphanumerics —
-                        # neither is sufficient alone, so register both and
-                        # keep KaTeX_Main as a legacy fallback.
-                        _font_rel_dirs = ("KaTeX/fonts", "Frameworks/KaTeX/fonts",
-                                          "Frameworks/katex/fonts", "katex/fonts", "")
-                        for _fname, _fam in (
-                                ("NotoSans-Regular.ttf", "Noto Sans"),
-                                ("NotoSansMath-Regular.ttf", "Noto Sans Math"),
-                                ("KaTeX_Main-Regular.ttf", "KaTeX_Main")):
-                            for _rel in _font_rel_dirs:
-                                _cand = (_os_f.path.join(_bundle_root, _rel, _fname)
-                                         if _rel else
-                                         _os_f.path.join(_bundle_root, _fname))
-                                if _os_f.path.exists(_cand):
-                                    if _font_path is None:
-                                        _font_path = _cand
-                                        _font_family = _fam
-                                    else:
-                                        _extra_font_paths.append(_cand)
-                                    break
-                        # Also locate the bundled NotoSansJP for the CJK
-                        # fallback chain. manimpango's register_font supports
-                        # multiple fonts, so registering NotoSansJP here lets
-                        # native Pango pick it up automatically when a string
-                        # contains CJK codepoints — this complements the
-                        # PIL-based CJK Text shim further down (the shim is
-                        # for plain `Text("中文")`, this is for inline mixed
-                        # content like axis labels and MathTex with CJK).
-                        for _rel in ("KaTeX/fonts/NotoSansJP-Regular.otf",
-                                     "Frameworks/KaTeX/fonts/NotoSansJP-Regular.otf",
-                                     "katex/fonts/NotoSansJP-Regular.otf"):
-                            _cand = _os_f.path.join(_bundle_root, _rel)
-                            if _os_f.path.exists(_cand):
-                                _cjk_font_path = _cand
-                                break
-                    if _font_path and hasattr(_mp, "register_font"):
-                        _mp.register_font(_font_path)
-                        print(f"[manim] registered font {_font_path}", flush=True)
-                        # Make sure Text uses it by default
-                        _m.config.font = _font_family or "KaTeX_Main"
-                        # Register the remaining faces so Pango's fallback
-                        # chain can reach codepoints the primary lacks.
-                        for _xf in _extra_font_paths:
-                            try:
-                                _mp.register_font(_xf)
-                                print(f"[manim] registered fallback font {_xf}",
-                                      flush=True)
-                            except Exception as _xfe:
-                                print(f"[manim] fallback font register failed: "
-                                      f"{type(_xfe).__name__}: {_xfe}", flush=True)
-                        # Register CJK font too if available — Pango's
-                        # fontconfig fallback chain will pull from any
-                        # registered font for codepoints the primary
-                        # font can't render.
-                        if _cjk_font_path:
-                            try:
-                                _mp.register_font(_cjk_font_path)
-                                print(f"[manim] registered CJK font {_cjk_font_path}",
-                                      flush=True)
-                            except Exception as _cjke:
-                                print(f"[manim] CJK font register failed: "
-                                      f"{type(_cjke).__name__}: {_cjke}", flush=True)
-                    else:
-                        print(f"[manim] WARN: no bundled font found (root={_bundle_root})", flush=True)
-                except Exception as _fe:
-                    print(f"[manim] font registration failed: {type(_fe).__name__}: {_fe}", flush=True)
                 _m.config.from_animation_number = 0
                 _m.config.upto_animation_number = -1
-                # Re-apply the chosen resolution + fps right before render
-                # (config can be reset between import and render). Uses the
-                # same 0..5 map as the initial setup, so 1440p / 4K / 8K
-                # render at TRUE resolution rather than collapsing to 1080p.
-                _q = int(globals().get('__codebench_manim_quality', '0') or '0')
-                _qfps = int(globals().get('__codebench_manim_fps', '0') or '0')
-                _cb_apply_quality(_m.config, _q, _qfps)
-                # Only retain frames in memory when we actually need them
-                # to assemble a GIF. mp4/html come from the movie pipeline
-                # and never touch _collected_frames, so collecting for them
-                # just wastes (a lot of) RAM and crashes iPad on big scenes.
-                _collect_enabled[0] = (_fmt == 'gif')
-                _collected_frames.clear()
-                # Clear any stale Stop sentinel from a previous run so this
-                # render isn't aborted on its first frame.
-                try:
-                    _cp_start = os.path.join(
-                        globals().get('__codebench_tool_dir', ''), '_cancel_render.txt')
-                    if _cp_start and os.path.exists(_cp_start):
-                        os.remove(_cp_start)
-                except OSError:
-                    pass
-                # Arm Stop for THIS scene before construct() runs. Until
-                # this was here the watchdog only started from the first
-                # write_frame, so anything before the first frame — a
-                # dataset download, an sklearn fit, any slow setup — left
-                # Stop with nothing listening and the button did nothing.
-                # New generation so a previous scene's watcher retires.
-                try:
-                    _cancel_gen[0] += 1
-                    _cancel_watch_started[0] = False
-                    _cancel_fw[0] = None
-                    _install_cancel_watchdog()
-                except Exception as _cwe:
-                    print(f"[stop] watchdog not armed: "
-                          f"{type(_cwe).__name__}: {_cwe}", flush=True)
                 _progress_scene[0] = self
                 _progress_phase('setup', scene=type(self).__name__)
                 try:
-                    _orig_render(self, *args, **kwargs)
+                    _rerun = _orig_render(self, *args, **kwargs)
                 finally:
                     # Don't keep the scene alive past its render; the cleanup
                     # after it counts on dropping every reference.
                     _progress_scene[0] = None
                 _progress_phase('finishing')
-                # Retire this scene's watchdog now that the render is done,
-                # so a Stop arriving in the gap before the next scene can't
-                # inject a KeyboardInterrupt into post-render cleanup. (On
-                # the exception path the next render's generation bump
-                # retires it instead.)
-                _cancel_gen[0] += 1
-                print(f"[manim-debug] frames_written={len(_collected_frames)} skip={getattr(self.renderer, 'skip_animations', '?')} sections_skip={getattr(self.renderer.file_writer.sections[-1], 'skip_animations', '?') if hasattr(self.renderer, 'file_writer') and self.renderer.file_writer.sections else '?'}")
-                try:
-                    fw = self.renderer.file_writer
-                    _log(f"fw attrs: movie={hasattr(fw,'movie_file_path')}, image={hasattr(fw,'image_file_path')}")
-                    if hasattr(fw, 'movie_file_path'):
-                        _log(f"movie_file_path={fw.movie_file_path}")
-                    # Resolve the output file, honoring the chosen format
-                    # (_fmt set above). The default order prefers the movie
-                    # file; gif and html wrap/convert the mp4 so the user's
-                    # pick wins.
-                    movie_path = str(fw.movie_file_path) if hasattr(fw, 'movie_file_path') and fw.movie_file_path else None
-                    img_path = str(fw.image_file_path) if hasattr(fw, 'image_file_path') and fw.image_file_path else None
-
-                    def _wrap_html(mp4_path):
-                        # Build a single self-contained .html file with the
-                        # rendered mp4 embedded as a base64 data URI — no
-                        # external file dependency, opens in any browser.
-                        # We stream the base64 in chunks so a large (tens of
-                        # MB) render doesn't spike memory building one giant
-                        # string, and we never cap the size. Returns the
-                        # html path on success, else None.
-                        import base64 as _b64
-                        if not (mp4_path and os.path.exists(mp4_path)):
-                            return None
-                        # Write the .html RIGHT NEXT TO the .mp4 (same dir,
-                        # same basename) so the in-app preview can find the
-                        # lightweight sibling mp4 and play THAT instead of
-                        # loading the multi-MB base64 data-URI html (which
-                        # exhausts WKWebView's WebContent memory and crashes
-                        # the app on iPad).
-                        html_path = os.path.splitext(mp4_path)[0] + ".html"
-                        _name = type(self).__name__
-                        try:
-                            with open(html_path, "w", encoding="utf-8") as _h:
-                                _h.write(
-                                    "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-                                    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                                    f"<title>{_name}</title>"
-                                    "<style>html,body{margin:0;height:100%;background:#000;"
-                                    "display:flex;align-items:center;justify-content:center}"
-                                    "video{max-width:100%;max-height:100%}</style></head><body>"
-                                    '<video controls autoplay loop muted playsinline src="data:video/mp4;base64,')
-                                # Stream base64 in 3 MB binary chunks (chunk
-                                # size is a multiple of 3 so chunk boundaries
-                                # never split a base64 quantum).
-                                with open(mp4_path, "rb") as _mp4:
-                                    while True:
-                                        _chunk = _mp4.read(3 * 1024 * 1024)
-                                        if not _chunk:
-                                            break
-                                        _h.write(_b64.b64encode(_chunk).decode("ascii"))
-                                _h.write('"></video></body></html>')
-                            if os.path.exists(html_path) and os.path.getsize(html_path) > 200:
-                                return html_path
-                        except Exception as _he:
-                            _log(f"manim HTML wrap failed: {_he}")
-                        return None
-
-                    # HTML requested → render mp4, then embed it.
-                    if _fmt == 'html' and movie_path and os.path.exists(movie_path) and os.path.getsize(movie_path) > 500:
-                        _html = _wrap_html(movie_path)
-                        if _html:
-                            __codebench_plot_path = _html
-                            _log(f"manim HTML: {_html} ({os.path.getsize(_html)} bytes)")
-                            print(f"[manim rendered] {_html}")
-                            _collected_frames.clear()
-                            return
-
-                    def _assemble_gif():
-                        # Build an animated GIF from the captured frames.
-                        # Returns the gif path on success, else None.
-                        if len(_collected_frames) < 2:
-                            return None
-                        from PIL import Image as _PILImage
-                        gif_path = os.path.join(_m.config.media_dir, f"{type(self).__name__}.gif")
-                        frames = _collected_frames
-                        if len(frames) > 80:
-                            step = len(frames) // 80
-                            frames = frames[::step]
-                        w, h = frames[0].size
-                        if w > 480:
-                            ratio = 480 / w
-                            new_size = (480, int(h * ratio))
-                            frames = [f.resize(new_size, _PILImage.LANCZOS) for f in frames]
-                        fps = _m.config.frame_rate or 15
-                        duration = max(int(1000 / fps), 33)
-                        frames[0].save(gif_path, save_all=True, append_images=frames[1:], duration=duration, loop=0, optimize=True)
-                        if os.path.exists(gif_path) and os.path.getsize(gif_path) > 100:
-                            return gif_path
-                        return None
-
-                    # GIF requested → assemble from frames first.
-                    if _fmt == 'gif':
-                        _gif = _assemble_gif()
-                        if _gif:
-                            __codebench_plot_path = _gif
-                            _log(f"manim GIF: {_gif}")
-                            print(f"[manim rendered] {_gif}")
-                            _collected_frames.clear()
-                            return
-
-                    # 1. Movie file (mp4) — the default path.
-                    if movie_path and os.path.exists(movie_path) and os.path.getsize(movie_path) > 500:
-                        __codebench_plot_path = movie_path
-                        _log(f"manim movie: {movie_path} ({os.path.getsize(movie_path)} bytes)")
-                        print(f"[manim rendered] {movie_path}")
-                        _collected_frames.clear()
-                        return
-                    # 2. Fallback: assemble GIF from captured frames.
-                    _gif = _assemble_gif()
-                    if _gif:
-                        __codebench_plot_path = _gif
-                        _log(f"manim GIF: {_gif}")
-                        print(f"[manim rendered] {_gif}")
-                        _collected_frames.clear()
-                        return
-                    # 3. Fallback: static PNG.
-                    if img_path and os.path.exists(img_path):
-                        __codebench_plot_path = img_path
-                        _log(f"manim PNG: {img_path}")
-                        print(f"[manim rendered] {img_path}")
-                    else:
-                        latest = None
-                        latest_t = 0
-                        for root, dirs, files in os.walk(_m.config.media_dir):
-                            for f in files:
-                                if f.endswith(('.mp4', '.mov', '.gif', '.png')):
-                                    fpath = os.path.join(root, f)
-                                    mt = os.path.getmtime(fpath)
-                                    if mt > latest_t:
-                                        latest = fpath
-                                        latest_t = mt
-                        if latest:
-                            __codebench_plot_path = latest
-                            _log(f"manim found: {latest}")
-                            print(f"[manim rendered] {latest}")
-                except Exception as e:
-                    _log(f"manim output error: {e}")
-                _collected_frames.clear()
+                _result = _ms_scene_result(self)
+                if _result is None:
+                    print(f"[manim] {type(self).__name__} wrote no video or image", flush=True)
+                    return _rerun
+                if not _ms_app_renders[0]:
+                    if _result.endswith('.mov'):
+                        _ms_make_playable([_result])
+                    _result = _ms_in_chosen_format(_result, type(self).__name__)
+                __codebench_plot_path = _result
+                # A transparent video waits until it is in an encoding this
+                # device can play.
+                if not (_ms_app_renders[0] and _result.endswith('.mov')):
+                    _ms_show_result(_result)
+                print(f"[manim rendered] {_result}", flush=True)
+                return _rerun
 
             manim.Scene.render = _offlinai_manim_render
             manim.Scene._offlinai_patched = True
@@ -2986,116 +2275,21 @@ try:
             manim.Scene._offlinai_play_patched = True
             _log("[manim] Scene.play patched with per-animation cleanup")
 
-        # CJK-aware Text factory.
+        # Text is manim's own class: Pango draws Chinese, Japanese and Korean
+        # with the bundled Noto fonts, as shapes that can be coloured, morphed
+        # and written like any other. (Until 1.7 the app put a function in its
+        # place that made pictures of such text.)
         #
-        # The bundled pycairo has no FreeType/Quartz backend, so manim's
-        # normal `Text('中文')` pipeline produces notdef boxes for any
-        # non-Latin glyph — there's no way for Cairo to load our bundled
-        # NotoSansJP. Sidestep that by intercepting the Text class at
-        # the manim-module level (before any user `from manim import *`)
-        # and, when the input has CJK codepoints, rasterize the text via
-        # Pillow's FreeType (which IS linked into Pillow on iOS) and
-        # return an `ImageMobject` instead of the SVG-derived VMobject.
-        # Non-CJK strings still go through the original Text class so
-        # LaTeX / English / math text is unaffected.
-        if not getattr(manim, "_offlinai_cjk_text_patched", False):
-            _orig_Text = manim.Text
-            _cjk_png_dir = os.path.join(_manim_media, "cjk_text")
-            os.makedirs(_cjk_png_dir, exist_ok=True)
-
-            def _has_cjk(s: str) -> bool:
-                for _ch in s:
-                    _cp = ord(_ch)
-                    if (0x3000 <= _cp <= 0x30FF
-                            or 0x3400 <= _cp <= 0x4DBF
-                            or 0x4E00 <= _cp <= 0x9FFF
-                            or 0xAC00 <= _cp <= 0xD7AF
-                            or 0xF900 <= _cp <= 0xFAFF
-                            or 0xFF00 <= _cp <= 0xFFEF):
-                        return True
-                return False
-
-            def _cjk_factory(*args, **kwargs):
-                # Accept either Text("中") or Text(text="中").
-                text_arg = args[0] if args else kwargs.get("text", "")
-                if not isinstance(text_arg, str) or not _has_cjk(text_arg):
-                    return _orig_Text(*args, **kwargs)
-                # Rasterize the whole string as one PNG and wrap in an
-                # ImageMobject. Stable hash of (text, size, color) gives
-                # us caching across re-renders.
-                try:
-                    from PIL import Image, ImageDraw, ImageFont
-                    import hashlib, manim as _mm
-                    _size_px = int(kwargs.get("font_size",
-                                              _mm.DEFAULT_FONT_SIZE) * 2)
-                    _color_str = str(kwargs.get("color", "WHITE"))
-                    _color_rgba = (255, 255, 255, 255)
-                    try:
-                        _col = _mm.utils.color.ManimColor(_color_str)
-                        _r, _g, _b = _col.to_rgb()
-                        _color_rgba = (int(_r * 255), int(_g * 255),
-                                       int(_b * 255), 255)
-                    except Exception:
-                        pass
-                    _key = hashlib.sha256(
-                        f"{text_arg}|{_size_px}|{_color_rgba}".encode("utf-8")
-                    ).hexdigest()[:16]
-                    _png = os.path.join(_cjk_png_dir, f"{_key}.png")
-                    if not os.path.exists(_png):
-                        # Find the bundled CJK font. Synced-folder mode
-                        # flattens KaTeX/fonts/*.otf to bundle root, so
-                        # also probe <App>.app/NotoSansJP-Regular.otf.
-                        _font_file = None
-                        for _rel in ("KaTeX/fonts/NotoSansJP-Regular.otf",
-                                     "katex/fonts/NotoSansJP-Regular.otf",
-                                     "NotoSansJP-Regular.otf"):
-                            if _bundle_root:
-                                _cand = os.path.join(_bundle_root, _rel)
-                                if os.path.exists(_cand):
-                                    _font_file = _cand
-                                    break
-                        if _font_file is None:
-                            print("[manim] CJK font not found; falling back to Text()",
-                                  flush=True)
-                            return _orig_Text(*args, **kwargs)
-                        _font = ImageFont.truetype(_font_file, _size_px)
-                        # Measure + add a small padding so antialiased
-                        # edges don't touch the image border.
-                        _bbox = _font.getbbox(text_arg)
-                        _w = (_bbox[2] - _bbox[0]) + 8
-                        _h = (_bbox[3] - _bbox[1]) + 8
-                        _img = Image.new("RGBA", (_w, _h), (0, 0, 0, 0))
-                        _draw = ImageDraw.Draw(_img)
-                        _draw.text((-_bbox[0] + 4, -_bbox[1] + 4),
-                                   text_arg, font=_font, fill=_color_rgba)
-                        _img.save(_png)
-                    # Height in manim units — roughly match what Text()
-                    # would produce for the same font_size.
-                    _mob = _mm.ImageMobject(_png)
-                    _font_size_units = kwargs.get("font_size",
-                                                  _mm.DEFAULT_FONT_SIZE)
-                    _target_h = _font_size_units / 48.0  # ~Text height rule of thumb
-                    _mob.scale_to_fit_height(_target_h)
-                    return _mob
-                except BaseException as _ce:
-                    print(f"[manim] CJK rasterize failed: {type(_ce).__name__}: {_ce} — falling back to Text()",
-                          flush=True)
-                    return _orig_Text(*args, **kwargs)
-
-            manim.Text = _cjk_factory
-            manim._offlinai_cjk_text_patched = True
-            _log("[manim] CJK-aware Text factory installed")
-
-            # Make VGroup accept ImageMobject children. Our CJK Text
-            # factory returns ImageMobject (rasterized via Pillow, since
-            # Cairo can't load CJK fonts on iOS), but user scripts do
-            # `VGroup(text1, text2, …)` which raises TypeError because
-            # VGroup.add() only accepts VMobject. Route non-VMobject
-            # adds through the base Mobject.add instead — positioning /
-            # fade / scale / shift all still work on mixed groups. The
-            # one operation that doesn't is per-vertex `Transform()`
-            # between a VMobject and an ImageMobject, which would need
-            # vector outlines neither side has anyway.
+        # Pictures in a VGroup are what scripts written here may still rely on.
+        if not getattr(manim, "_ms_images_in_vgroups", False):
+            manim._ms_images_in_vgroups = True
+            # Make VGroup accept ImageMobject children: VGroup(image, text)
+            # raises TypeError on a desktop because VGroup.add() only takes
+            # VMobjects. Route the others through the base Mobject.add
+            # instead — positioning / fade / scale / shift all still work on
+            # mixed groups. The one operation that doesn't is per-vertex
+            # `Transform()` between a VMobject and an ImageMobject, which
+            # would need vector outlines the image hasn't got.
             try:
                 _VGroup = manim.VGroup
                 _ImageMobject = manim.ImageMobject
@@ -3214,21 +2408,6 @@ try:
     except ImportError:
         pass
 
-    # Test helper for templates (avoids nested exec + try/except indentation issues)
-    _offlinai_test_pass = 0
-    _offlinai_test_fail = 0
-    _offlinai_test_errors = []
-    def _offlinai_test(name, fn):
-        global _offlinai_test_pass, _offlinai_test_fail, _offlinai_test_errors
-        try:
-            fn()
-            _offlinai_test_pass += 1
-            print("  ok " + str(name))
-        except Exception as _te:
-            _offlinai_test_fail += 1
-            _offlinai_test_errors.append((str(name), str(_te)[:100]))
-            print("  FAIL " + str(name) + ": " + str(_te)[:80])
-
     # Auto-inject `from manim import *` so that scripts which reference
     # Scene / VGroup / Text / etc. without their own import still run.
     # Strategy: use tokenize to find *bare identifiers* in the user's code
@@ -3281,70 +2460,75 @@ try:
                 _n in _offlinai_code for _n in _manim_names
             )
 
+    # The script runs in a module of its own, made new each time: names a
+    # script leaves behind (its own `list = …`, a scene of the same name)
+    # don't reach the next one, or this wrapper. It starts with the modules
+    # and functions scripts here have always found ready.
+    import types as _ms_types
+    _ms_script = _ms_types.ModuleType('__manimstudio_script__')
+    for _name in ('base64', 'io', 'os', 'sys', 'time', 'traceback', 'uuid', 'warnings',
+                  'np', 'math', 'cmath', 'factorial', 'gcd', 'comb', 'perm', 'isqrt',
+                  'Fraction', 'decimal', 'Decimal', 'ctypes'):
+        if _name in globals():
+            setattr(_ms_script, _name, globals()[_name])
+    # pickle and joblib look classes up through sys.modules.
+    sys.modules['__manimstudio_script__'] = _ms_script
+    _ms_names = _ms_script.__dict__
+    _ms_names['__builtins__'] = __builtins__
+    # Where relative paths start, for `Path(__file__).parent / "data.csv"`.
+    _ms_names['__file__'] = os.path.join(
+        os.path.dirname(__codebench_tool_dir), 'Workspace', 'scene.py')
+    _is_manim_script = _has_manim_import or _looks_like_manim
+    if not _is_manim_script:
+        # A plain Python script gets to run its `if __name__ == "__main__":`
+        # part. A manim script doesn't, as with the manim command: the app
+        # renders its scenes.
+        _ms_names['__name__'] = '__main__'
+        # The real __main__ is the terminal's. Let pickle and torch.save
+        # find the script's own classes there.
+        def _ms_script_name(_wanted):
+            return getattr(sys.modules.get('__manimstudio_script__'), _wanted)
+        sys.modules['__main__'].__getattr__ = _ms_script_name
     if _looks_like_manim:
         try:
-            exec('from manim import *', globals(), globals())
+            exec('from manim import *', _ms_names)
             _log("auto-injected `from manim import *` (user code references manim names)")
         except BaseException as _mi_err:
             _log(f"manim auto-import failed: {type(_mi_err).__name__}: {_mi_err}")
             print(f"[runtime] manim auto-import failed: {type(_mi_err).__name__}: {_mi_err}", flush=True)
 
-    # ── Snapshot global names BEFORE executing user code ────────────
-    # We use this to identify which Scene classes were actually DEFINED
-    # by this run (not just leftover from a previous script in the same
-    # long-lived interpreter). Without this, running e.g. pip_demo.py
-    # after an earlier manim script would happily re-render that
-    # earlier script's Scene class.
-    # Snapshot CLASS IDENTITIES, not just names. The original code only
-    # recorded `set(globals().keys())` and treated anything whose name was
-    # already present as "stale" — but on a re-run of the same script,
-    # `class MyScene(Scene):` *re-binds* the same name to a brand-new class
-    # object, so the name isn't new even though the class is. That made
-    # the second-and-later runs of the same script fail with
-    # "<class> not found in [] — falling back to all scenes" and then
-    # finding nothing to render.
-    #
-    # Mapping name → id() gives us the right signal: if the name's id
-    # changed, the user freshly defined that class in this run.
-    _globals_before_exec = set(globals().keys())
-    _class_ids_before_exec = {
-        _n: id(_v) for _n, _v in globals().items() if isinstance(_v, type)
-    }
+    # exit() would also close the terminal's input; sys.exit() ends the script.
+    _ms_names['exit'] = _ms_names['quit'] = sys.exit
+    if '_ms_app_renders' in globals():
+        _ms_app_renders[0] = False
 
     # Execute user code
     _log("Executing user code...")
-    exec(_offlinai_code, globals(), globals())
+    _ms_stop = _MSStop(watching=globals().get('__codebench_stoppable') == '1')
+    _ms_exited = False
+    try:
+        import manimstudio_output as _ms_output
+        _ms_output.run(_offlinai_code, _ms_names)
+    except SystemExit as _exit:
+        _ms_exited = True
+        if _exit.code not in (None, 0):
+            _ms_failed(_exit)
     _log("User code finished")
 
     # Auto-detect and render manim Scene subclasses if user didn't call render() manually.
     #
-    # Two guards to avoid false positives:
-    #   1. The user code must look like manim (import statement or
-    #      `class X(Scene):` pattern). Caught by _looks_like_manim or
-    #      a quick regex scan here.
-    #   2. The Scene class must have been *defined or re-bound* in this
-    #      run (i.e. its name wasn't in globals before we exec'd the
-    #      user code).
-    _user_defined_a_scene = False
-    if _looks_like_manim or 'class ' in _offlinai_code and 'Scene' in _offlinai_code:
-        _user_defined_a_scene = True
+    # Only if the code looks like manim: an import statement, manim's names,
+    # or a `class X(…Scene…)`.
+    _user_defined_a_scene = (_is_manim_script
+                             or 'class ' in _offlinai_code and 'Scene' in _offlinai_code)
 
-    if _user_defined_a_scene and not __codebench_plot_path:
+    if _user_defined_a_scene and not _ms_exited and not __codebench_plot_path:
         try:
             import manim as _manim_detect
             _scene_classes = []
-            for _name, _obj in list(globals().items()):
+            _without_construct = []
+            for _name, _obj in list(_ms_names.items()):
                 if not isinstance(_obj, type):
-                    continue
-                # "Defined or re-defined in this run" check — the name is
-                # either brand-new (wasn't in globals pre-exec) OR its
-                # bound object's id changed (rebinding via re-running
-                # `class X(Scene):`). Either way it's a fresh class from
-                # the current script, not a leftover from a previous run.
-                _was_new_name = _name not in _globals_before_exec
-                _was_rebound = (_name in _class_ids_before_exec
-                                and _class_ids_before_exec[_name] != id(_obj))
-                if not (_was_new_name or _was_rebound):
                     continue
                 try:
                     _is_scene = issubclass(_obj, _manim_detect.Scene) and _obj is not _manim_detect.Scene
@@ -3352,102 +2536,77 @@ try:
                     _is_scene = False
                 if not _is_scene:
                     continue
-                # Skip manim-internal names that snuck in via
-                # `from manim import *` (we handle the re-export by
-                # checking __module__ below).
+                # Skip manim's own classes, which `from manim import *`
+                # brings in.
                 if (_obj.__module__ or "").startswith("manim."):
                     continue
-                if _name.startswith('_'):
+                if _name.startswith('_') or any(_obj is _c for _, _c in _scene_classes):
+                    continue
+                # A class without a construct() is there for others to build
+                # on (`class Base(Scene)` with shared helpers).
+                if _obj.construct is _manim_detect.Scene.construct:
+                    _without_construct.append(_name)
                     continue
                 _scene_classes.append((_name, _obj))
+            # The script's own scenes, as with the manim command. Imported
+            # ones are rendered only if it has none.
+            _scene_classes = ([(_n, _c) for _n, _c in _scene_classes
+                               if _c.__module__ == _ms_names['__name__']]
+                              or _scene_classes)
+            if _without_construct and not _scene_classes:
+                print(f"[manim] nothing to render: {', '.join(_without_construct)} "
+                      f"has no construct() method", flush=True)
 
-            # ── Class-picker filter ─────────────────────────────────
-            # Use the value LOCKED at wrapper entry (top of the script,
-            # before user code or any other globals fiddling). The
-            # original global `__codebench_target_scene` has been
-            # observed empty here even when Swift set it — root cause
-            # unclear. Reading from the locked-in copy is reliable.
-            try:
-                _picker_target = _codebench_picker_target_locked
-            except NameError:
-                _picker_target = ""
+            # ── The scene chosen in the app ─────────────────────────
+            _picker_target = _codebench_picker_target_locked
             if _picker_target and _picker_target != "*":
                 _matched = [(n, c) for n, c in _scene_classes if n == _picker_target]
                 if _matched:
-                    print(f"[manim] Class picker: rendering "
-                          f"'{_picker_target}' only "
-                          f"(of {len(_scene_classes)} detected)",
-                          flush=True)
+                    _log(f"Class picker: '{_picker_target}' only (of {len(_scene_classes)} detected)")
                     _scene_classes = _matched
                 else:
-                    print(f"[manim] Class picker: '{_picker_target}' not "
-                          f"found in {[n for n, _ in _scene_classes]} — "
-                          f"falling back to all scenes",
-                          flush=True)
+                    print(f"[manim] there is no {_picker_target} in the script; "
+                          f"rendering all scenes", flush=True)
 
             if _scene_classes:
-                # Render every selected Scene class in definition order,
-                # then stitch the outputs into a single MP4. With one
-                # class selected, no stitch happens (single mp4 IS the
-                # output). With many, we still produce one combined file
-                # so the preview-panel contract holds (exactly one
-                # `[manim rendered]` line → one video file).
-                print(f"[manim] Auto-rendering {len(_scene_classes)} scene(s): "
-                      f"{', '.join(n for n, _ in _scene_classes)}",
-                      flush=True)
+                # Render every selected Scene class in definition order. With
+                # several, one video of them all is made at the end; each
+                # scene's own video stays next to it.
+                if len(_scene_classes) > 1:
+                    print(f"[manim] rendering {len(_scene_classes)} scenes: "
+                          f"{', '.join(n for n, _ in _scene_classes)}",
+                          flush=True)
 
-                _rendered_mp4s: list = []
+                _results = []       # (scene, file) for each one that worked
+                _stopped = False
+                _ms_app_renders[0] = True
                 for _scene_name, _scene_cls in _scene_classes:
                     _log(f"Auto-rendering Scene: {_scene_name}")
                     print(f"[manim] → {_scene_name}...", flush=True)
-                    # manim's `print_file_ready_message` sets
-                    # `config["output_file"]` globally after every render.
-                    # On the next scene, `SceneFileWriter.init_output_directories`
-                    # sees that leftover value and reuses it as the output
-                    # path — so scene #2, #3, … all overwrite scene #1's
-                    # mp4. Reset through the dict setter (NOT `.output_file`
-                    # — the property's `_set_dir` coerces Path-or-None weirdly,
-                    # and earlier attempts used `_m` which wasn't in scope at
-                    # this outer-loop nesting, silently swallowing the reset).
+                    # manim sets config["output_file"] after every render, and
+                    # the next scene would write to that same file. Reset
+                    # through the dict setter: the property's own setter turns
+                    # "" into a path.
                     try:
                         _manim_detect.config["output_file"] = ""
                     except Exception as _re:
                         print(f"[manim] couldn't reset output_file: {_re}",
                               flush=True)
+                    __codebench_plot_path = ""
                     try:
                         _auto_scene = _scene_cls()
                         _auto_scene.render()
-                        print(f"[manim] {_scene_name}.render() returned.", flush=True)
-                        try:
-                            _fw = getattr(_auto_scene, 'renderer', None)
-                            _fw = getattr(_fw, 'file_writer', None)
-                            _mp = str(getattr(_fw, 'movie_file_path', '') or '')
-                            if _mp and os.path.exists(_mp) and os.path.getsize(_mp) > 500 \
-                               and _mp not in _rendered_mp4s:
-                                _rendered_mp4s.append(_mp)
-                                print(f"[manim]   → captured {os.path.basename(_mp)} "
-                                      f"({os.path.getsize(_mp)} bytes)",
-                                      flush=True)
-                            elif _mp in _rendered_mp4s:
-                                print(f"[manim]   ! {_scene_name} wrote to "
-                                      f"{os.path.basename(_mp)} which was "
-                                      f"already captured — overwrite?",
-                                      flush=True)
-                        except Exception as _pe:
-                            _log(f"couldn't locate {_scene_name} movie file: {_pe}")
+                        if __codebench_plot_path:
+                            _results.append((_scene_name, __codebench_plot_path))
                     except KeyboardInterrupt:
-                        # User tapped Stop — abort this scene AND every
-                        # remaining scene (don't fall through to the next
-                        # one in the auto-render loop).
-                        print("[manim] render stopped by user — "
-                              "aborting remaining scenes.", flush=True)
+                        # Stop ends this scene and the ones after it.
+                        _ms_stop.finished()
+                        _stopped = True
+                        print("[manim] render stopped by user", flush=True)
                         break
                     except BaseException as _render_err:
-                        import traceback as _tb
-                        print(f"[manim] {_scene_name}.render() failed: "
-                              f"{type(_render_err).__name__}: {_render_err}",
-                              flush=True)
-                        _tb.print_exc()
+                        print(f"[manim] {_scene_name} failed:", flush=True)
+                        _ms_failed(_render_err)
 
                     # ── Inter-scene cleanup hook ─────────────────────
                     # Manim holds mobject/camera/renderer state on the
@@ -3655,483 +2814,114 @@ try:
                         import psutil as _psu_c
                         _avail = _psu_c.virtual_memory().available
                         if _avail < 500 * 1024 * 1024:
-                            _log(f"[splt] stopping: only "
-                                 f"{_avail // (1024*1024)} MB RAM free, "
-                                 f"remaining scenes would risk OOM. "
-                                 f"Rendered {len(_rendered_mp4s)} of "
-                                 f"{len(_scene_classes)} scenes.")
+                            _left = [_n for _n, _ in _scene_classes][
+                                [_n for _n, _ in _scene_classes].index(_scene_name) + 1:]
+                            if _left:
+                                print(f"[manim] only {_avail // (1024*1024)} MB of memory "
+                                      f"is free, so {', '.join(_left)} "
+                                      f"{'was' if len(_left) == 1 else 'were'} not rendered. "
+                                      f"Close other apps and render "
+                                      f"{'it' if len(_left) == 1 else 'them'} from the "
+                                      f"scene menu.", flush=True)
                             break
                     except Exception:
                         pass
 
-                # Stitch multiple scene MP4s into one combined file. We
-                # decode every frame and re-encode into a fresh output
-                # stream — slower than stream-copy, but robust to any
-                # per-clip SPS/PPS/timebase drift. Earlier stream-copy
-                # attempts silently dropped all but the last clip's
-                # packets when the mux rejected mismatched extradata,
-                # which is the "only combines the last class" bug.
-                if len(_rendered_mp4s) >= 2:
-                    __codebench_plot_path = _rendered_mp4s[-1]   # default fallback
-                    _combined_path = os.path.join(
-                        os.path.dirname(_rendered_mp4s[0]),
-                        "combined_scenes.mp4",
-                    )
-
-                    def _clip_codec_signature(path):
-                        # Tuple identifying a clip's codec config.
-                        # Two clips can be stream-copy concatenated
-                        # iff their signatures are equal. Returns
-                        # None on probe failure.
+                _ms_app_renders[0] = False
+                _videos = [(_n, _p) for _n, _p in _results
+                           if _p.endswith(('.mp4', '.mov', '.webm'))]
+                _final = (_videos or _results or [("", "")])[-1][1]
+                _title = _videos[-1][0] if len(_videos) == 1 else "All scenes"
+                try:
+                    if len(_videos) >= 2 and not _stopped:
+                        _progress_phase('finishing')
+                        _first = _videos[0][1]
+                        _joined = os.path.join(os.path.dirname(_first), "combined_scenes"
+                                               + os.path.splitext(_first)[1])
                         try:
-                            import av as _av_p
-                            _p = _av_p.open(path)
-                            _ps = _p.streams.video[0]
-                            _cc = _ps.codec_context
-                            sig = (
-                                str(getattr(_cc, "name", "")),
-                                int(getattr(_cc, "width", 0) or 0),
-                                int(getattr(_cc, "height", 0) or 0),
-                                str(getattr(_cc, "pix_fmt", "") or ""),
-                                str(getattr(_cc, "profile", "") or ""),
-                                str(getattr(_ps, "average_rate", "")
-                                    or ""),
-                            )
-                            _p.close()
-                            return sig
-                        except Exception:
-                            return None
-
-                    _stream_copy_done = False
-                    try:
-                        import av as _av
-                        # Probe every clip up front — stream-copy is
-                        # only safe if EVERY clip matches the first.
-                        _sigs = [_clip_codec_signature(p)
-                                 for p in _rendered_mp4s]
-                        _all_match = (
-                            all(s is not None for s in _sigs)
-                            and len(set(_sigs)) == 1
-                        )
-                        if _all_match:
-                            _out_ct = _av.open(_combined_path, mode="w")
-                            _in0 = _av.open(_rendered_mp4s[0])
-                            _in0_s = _in0.streams.video[0]
-                            _out_stream = _out_ct.add_stream_from_template(
-                                _in0_s)
-                            # A template carries the codec but not its mp4 tag:
-                            # HEVC partials written as `hvc1` come back out of a
-                            # stream copy as `hev1`, which AVFoundation reports
-                            # as neither playable nor decodable. The name here is
-                            # the encoder ffmpeg would use for the copy, which
-                            # for HEVC reads as `libx265` — match the family.
-                            _rc = (getattr(_out_stream.codec_context, "name", "")
-                                   or "").lower()
-                            if "hevc" in _rc or "265" in _rc:
-                                try:
-                                    _out_stream.codec_tag = "hvc1"
-                                except Exception as _rte:
-                                    print(f"[concat] remux hvc1 tag rejected: "
-                                          f"{type(_rte).__name__}: {_rte}", flush=True)
-                            _in0.close()
-
-                            _muxed = 0
-                            _dropped = 0
-                            _pts_offset = 0
-                            _last_duration = 1
-
-                            for _src_i, _src in enumerate(_rendered_mp4s):
-                                _in_ct = _av.open(_src)
-                                _in_s = _in_ct.streams.video[0]
-                                _clip_last_pts = 0
-                                for _pkt in _in_ct.demux(_in_s):
-                                    if _pkt.dts is None:
-                                        continue
-                                    try:
-                                        _pkt.stream = _out_stream
-                                        if _pkt.pts is not None:
-                                            _pkt.pts = _pkt.pts + _pts_offset
-                                            _clip_last_pts = max(
-                                                _clip_last_pts, _pkt.pts)
-                                        if _pkt.dts is not None:
-                                            _pkt.dts = _pkt.dts + _pts_offset
-                                        _last_duration = (
-                                            _pkt.duration or _last_duration)
-                                        _out_ct.mux(_pkt)
-                                        _muxed += 1
-                                    except Exception:
-                                        _dropped += 1
-                                _pts_offset = _clip_last_pts + _last_duration
-                                _in_ct.close()
-
-                            _out_ct.close()
-
-                            if (_muxed > 0
-                                    and os.path.exists(_combined_path)
-                                    and os.path.getsize(_combined_path) > 500):
-                                __codebench_plot_path = _combined_path
-                                print(f"[manim rendered] {_combined_path}",
-                                      flush=True)
-                                print(f"[manim] combined "
-                                      f"{len(_rendered_mp4s)} scenes "
-                                      f"({_muxed} packets, {_dropped} "
-                                      f"dropped) via stream-copy",
-                                      flush=True)
-                                _stream_copy_done = True
-                            else:
-                                print(f"[manim] stream-copy yielded no "
-                                      f"packets; trying re-encode "
-                                      f"fallback", flush=True)
-                        else:
-                            # Sigs differ: either different quality
-                            # presets, dimensions, codecs — can't
-                            # stream-copy, must re-encode.
-                            print(f"[manim] clip codec signatures "
-                                  f"differ ({len(set(_sigs))} variants) "
-                                  f"— using re-encode fallback",
-                                  flush=True)
-                    except Exception as _sce:
-                        print(f"[manim] stream-copy failed "
-                              f"({type(_sce).__name__}: {_sce}) — "
-                              f"trying re-encode fallback",
-                              flush=True)
-
-                    # ── Re-encode fallback ─────────────────────────
-                    # Needed when (a) clips have heterogeneous codec
-                    # parameters or (b) stream-copy produced no output.
-                    # Our bundled PyAV 17.0.1pre has a bug on FFmpeg
-                    # 8.x where `avcodec_send_frame` returns EOF
-                    # unexpectedly. Workaround: drain pending packets
-                    # after every EOFError and retry the frame.
-                    if not _stream_copy_done:
-                        try:
-                            import av as _av
-                            # Pick output dims/rate from the LARGEST
-                            # clip so nothing gets cropped. Also pick
-                            # the MAX source bitrate so our re-encode
-                            # doesn't quality-starve — quality loss
-                            # from re-encoding h264 → h264 at an
-                            # equivalent-or-higher bitrate is typically
-                            # ~1-2 dB PSNR, visually imperceptible.
-                            _max_w = 0
-                            _max_h = 0
-                            _max_rate = 15
-                            _max_bitrate = 0
-                            for _p in _rendered_mp4s:
-                                try:
-                                    _pp = _av.open(_p)
-                                    _ps = _pp.streams.video[0]
-                                    _max_w = max(_max_w,
-                                                 _ps.codec_context.width or 0)
-                                    _max_h = max(_max_h,
-                                                 _ps.codec_context.height or 0)
-                                    _max_rate = max(_max_rate,
-                                                    float(_ps.average_rate
-                                                          or 15))
-                                    _bps = (getattr(_pp, "bit_rate", 0) or 0)
-                                    _max_bitrate = max(_max_bitrate, _bps)
-                                    _pp.close()
-                                except Exception:
-                                    pass
-                            if _max_w == 0 or _max_h == 0:
-                                raise RuntimeError("couldn't probe any clip")
-
-                            # ── Memory guardrail ──────────────────
-                            # Before touching the encoder, make sure
-                                # we have enough headroom for its
-                                # internal frame buffer (~15 frames).
-                                # At worst-case (1080p60) that's
-                                # ~100 MB. If we're already under 200 MB
-                                # free, skip re-encode and emit last
-                                # scene rather than risk jetsam.
-                            try:
-                                import psutil as _psu
-                                _avail = _psu.virtual_memory().available
-                                _buffer_need = (_max_w * _max_h * 3
-                                                * 15)   # 15 frames RGB
-                                if _avail < max(200 * 1024 * 1024,
-                                                _buffer_need * 3):
-                                    print(f"[manim] skipping re-encode: "
-                                          f"only {_avail // (1024*1024)} "
-                                          f"MB available, need headroom "
-                                          f"for {_buffer_need // (1024*1024)}"
-                                          f" MB of encoder buffers",
-                                          flush=True)
-                                    raise MemoryError("insufficient RAM")
-                            except MemoryError:
-                                raise
-                            except Exception:
-                                pass
-
-                            _out_ct = _av.open(_combined_path, mode="w")
-                            # GPU toggle (header bolt button). When the
-                            # user has it off, ContentView.triggerRender
-                            # sets OFFLINAI_MANIM_GPU=0. Default-on
-                            # (=hardware videotoolbox) because it's ~5×
-                            # faster. The software fallback is mpeg4 — the
-                            # bundled ffmpeg build has NO libx264 (GPL), so
-                            # selecting libx264 here would fail to find the
-                            # encoder and abort the concat.
-                            import os as _os_gpu
-                            _gpu_codec = ("h264_videotoolbox"
-                                          if _os_gpu.environ.get(
-                                              "OFFLINAI_MANIM_GPU", "1") != "0"
-                                          else "mpeg4")
-                            # A transparent render must NOT be re-encoded to
-                            # h264/yuv420p — that silently throws the alpha
-                            # channel away and the user gets a black
-                            # background. qtrle/argb is lossless and keeps it.
-                            _tp_concat = (globals().get(
-                                '__codebench_manim_format', 'mp4') or 'mp4'
-                            ).lower() == 'mov'
-                            # VideoToolbox's H.264 encoder stops well short of
-                            # 8K (4096x2304 on an M4), and avcodec_open2 fails
-                            # LAZILY at the first encode — long after
-                            # add_stream() returned OK — so wrapping add_stream
-                            # never catches it. Where the ceiling sits belongs
-                            # to the media engine, not the OS, so ask the device
-                            # rather than hardcoding it: python-ios-lib's
-                            # ios_encoder probes H.264 then HEVC and hands back
-                            # the encoder plus the mp4 tag it needs.
-                            _concat_tag = None
-                            if _gpu_codec == "h264_videotoolbox":
-                                try:
-                                    from manim.utils.ios_encoder import (
-                                        videotoolbox_codec as _vt_pick)
-                                    _gpu_codec, _concat_tag = _vt_pick(_max_w, _max_h)
-                                    print(f"[concat] {_max_w}x{_max_h} -> "
-                                          f"{_gpu_codec}"
-                                          f"{' (' + _concat_tag + ')' if _concat_tag else ''}",
-                                          flush=True)
-                                except Exception as _vte:
-                                    # Older python-ios-lib without the probe:
-                                    # keep H.264 and let the fallback below act.
-                                    print(f"[concat] encoder probe unavailable "
-                                          f"({type(_vte).__name__}) — keeping "
-                                          f"{_gpu_codec}", flush=True)
-                            if _tp_concat:
-                                _gpu_codec = "qtrle"; _concat_tag = None
-                            _concat_stream = _out_ct.add_stream(
-                                _gpu_codec, rate=int(_max_rate))
-                            _concat_stream.width = _max_w
-                            _concat_stream.height = _max_h
-                            _concat_pix = "argb" if _tp_concat else "yuv420p"
-                            _concat_stream.pix_fmt = _concat_pix
-                            # ffmpeg defaults HEVC-in-mp4 to `hev1`, which is
-                            # legal and which AVFoundation refuses to play — the
-                            # render would finish and hand back a file the
-                            # device that made it cannot open.
-                            if _concat_tag and _gpu_codec.startswith("hevc"):
-                                try:
-                                    _concat_stream.codec_tag = _concat_tag
-                                except Exception as _tge:
-                                    print(f"[concat] codec_tag {_concat_tag} "
-                                          f"rejected: {type(_tge).__name__}: {_tge}",
-                                          flush=True)
-                            # Quality-preserving bitrate: match the
-                            # highest source bitrate, with a floor of
-                            # 3 Mbps for 480p / 6 Mbps for 720p+ /
-                            # 12 Mbps for 1080p+ so upscaled content
-                            # doesn't look worse than the source.
-                            if _max_h >= 1080:
-                                _floor = 12_000_000
-                            elif _max_h >= 720:
-                                _floor = 6_000_000
-                            else:
-                                _floor = 3_000_000
-                            _concat_stream.bit_rate = max(
-                                int(_max_bitrate), _floor)
-
-                            # avcodec_open2 is lazy. Without this an encoder
-                            # that can't take this resolution fails at the first
-                            # frame, far from here, and we ship an empty file.
-                            # Open it now; on failure rebuild on a fresh
-                            # container with software mpeg4. Best-effort — if
-                            # this PyAV doesn't expose codec_context.open() we
-                            # behave exactly as before.
-                            try:
-                                _concat_stream.codec_context.open()
-                            except AttributeError:
-                                pass
-                            except Exception as _ce:
-                                print(f"[concat] {_gpu_codec} failed to open at "
-                                      f"{_max_w}x{_max_h}: "
-                                      f"{type(_ce).__name__}: {_ce} — "
-                                      f"falling back to mpeg4", flush=True)
-                                try:
-                                    _out_ct.close()
-                                except Exception:
-                                    pass
-                                _out_ct = _av.open(_combined_path, mode="w")
-                                _gpu_codec = "mpeg4"
-                                _concat_stream = _out_ct.add_stream(
-                                    _gpu_codec, rate=int(_max_rate))
-                                _concat_stream.width = _max_w
-                                _concat_stream.height = _max_h
-                                _concat_stream.pix_fmt = _concat_pix
-                                _concat_stream.bit_rate = max(
-                                    int(_max_bitrate), _floor)
-
-                            def _drain(stream, sink):
-                                # Pull every queued packet from the
-                                # encoder. Tolerates the PyAV 17 /
-                                # FFmpeg 8 EOFError quirk — EOFError
-                                # just means "no more ready packets".
-                                try:
-                                    for _p in stream.encode():
-                                        sink(_p)
-                                except EOFError:
-                                    pass
-                                except Exception:
-                                    pass
-
-                            def _feed_frame(stream, frame, sink):
-                                # Encode one frame, working around
-                                # PyAV's over-eager EOFError by
-                                # draining first and retrying once.
-                                try:
-                                    for _p in stream.encode(frame):
-                                        sink(_p)
-                                    return True
-                                except EOFError:
-                                    pass
-                                _drain(stream, sink)
-                                try:
-                                    for _p in stream.encode(frame):
-                                        sink(_p)
-                                    return True
-                                except Exception:
-                                    return False
-
-                            _encoded = 0
-                            _skipped = 0
-                            _pts_counter = 0
-                            _mux_sink = lambda p: _out_ct.mux(p)
-
-                            for _src_i, _src in enumerate(_rendered_mp4s):
-                                try:
-                                    _in_ct = _av.open(_src)
-                                except Exception as _oe:
-                                    print(f"[manim] couldn't open clip "
-                                          f"{_src_i}: {_oe}", flush=True)
-                                    continue
-                                _in_s = _in_ct.streams.video[0]
-                                for _frame in _in_ct.decode(_in_s):
-                                    try:
-                                        _arr = _frame.to_ndarray(format="rgb24")
-                                        _clean = _av.VideoFrame.from_ndarray(
-                                            _arr, format="rgb24")
-                                        _clean.pts = _pts_counter
-                                        _pts_counter += 1
-                                        if _feed_frame(_concat_stream,
-                                                       _clean, _mux_sink):
-                                            _encoded += 1
-                                        else:
-                                            _skipped += 1
-                                    except Exception:
-                                        _skipped += 1
-                                _in_ct.close()
-                                # Drain between clips so encoder
-                                # doesn't carry state across boundaries.
-                                _drain(_concat_stream, _mux_sink)
-
-                            # Final drain (last clip's trailing frames).
-                            _drain(_concat_stream, _mux_sink)
-                            _out_ct.close()
-
-                            if (_encoded > 0
-                                    and os.path.exists(_combined_path)
-                                    and os.path.getsize(_combined_path) > 500):
-                                __codebench_plot_path = _combined_path
-                                print(f"[manim rendered] {_combined_path}",
-                                      flush=True)
-                                print(f"[manim] combined "
-                                      f"{len(_rendered_mp4s)} scenes "
-                                      f"({_encoded} frames, {_skipped} "
-                                      f"skipped) via re-encode",
-                                      flush=True)
-                            else:
-                                print(f"[manim] re-encode also yielded "
-                                      f"empty video "
-                                      f"({_encoded} encoded, {_skipped} "
-                                      f"skipped) — emitting last scene",
-                                      flush=True)
-                                __codebench_plot_path = _rendered_mp4s[-1]
-                                print(f"[manim rendered] "
-                                      f"{_rendered_mp4s[-1]}", flush=True)
-                        except Exception as _re:
-                            import traceback as _rtb
-                            _log(f"re-encode fallback failed: {_re}")
-                            _rtb.print_exc()
-                            __codebench_plot_path = _rendered_mp4s[-1]
-                            print(f"[manim] concat failed both paths "
-                                  f"({_re}); emitting last scene",
-                                  flush=True)
-                            print(f"[manim rendered] "
-                                  f"{_rendered_mp4s[-1]}", flush=True)
+                            _how = _ms_output.combine(
+                                [_p for _, _p in _videos], _joined,
+                                encode_again=getattr(sys.modules.get('manimstudio_encoder'),
+                                                     'join', None))
+                            _final = _joined
+                            print(f"[manim] combined {len(_videos)} scenes into one video "
+                                  f"({_how})", flush=True)
+                            if len(_videos) < len(_results):
+                                print(f"[manim] {len(_results) - len(_videos)} without "
+                                      f"animations: saved as images instead", flush=True)
+                        except Exception as _je:
+                            print(f"[manim] couldn't combine the scenes "
+                                  f"({type(_je).__name__}: {_je}); showing the last one. "
+                                  f"Every scene's own video is in History.", flush=True)
+                    if _final.endswith('.mov'):
+                        # After they are combined: manim's encoding always
+                        # joins by copying.
+                        _ms_make_playable(dict.fromkeys(
+                            [_final] + [_p for _, _p in _videos]))
+                    if _final and not _stopped:
+                        _final = _ms_in_chosen_format(_final, _title)
+                except KeyboardInterrupt:
+                    _ms_stop.finished()
+                    print("[manim] render stopped by user", flush=True)
+                __codebench_plot_path = _final
+                if _final:
+                    _ms_show_result(_final)
+                    if _final != _results[-1][1]:
+                        print(f"[manim rendered] {_final}", flush=True)
             else:
                 _log("no user-defined Scene classes in this run — skipping auto-render")
         except ImportError:
             pass
         except Exception as _ae:
             _log(f"Auto-render outer error: {_ae}")
-            print(f"[manim] auto-detect outer error: {_ae}", flush=True)
+            _ms_failed(_ae)
 
-    # Auto-save any unsaved matplotlib figures
-    try:
-        _plt = sys.modules.get('matplotlib.pyplot')  # only if the script used it
-        if _plt and hasattr(_plt, 'get_fignums') and _plt.get_fignums() and not __codebench_plot_path:
-            _plt.show()
-    except Exception:
-        pass
-except Exception:
-    traceback.print_exc()
+    # A chart the script drew but didn't show, if it is all there is to see.
+    if _ms_charts is not None and not __codebench_plot_path:
+        if not _ms_shown:
+            _ms_charts.show_open_figures()
+        if _ms_shown:
+            __codebench_plot_path = _ms_shown[-1]
+except KeyboardInterrupt:
+    print("[stop] stopped by user", flush=True)
+except _MSCannotRun as _why:
+    import json
+    __codebench_failed = "1"
+    __codebench_errors = json.dumps([{"line": None, "column": 1, "message": str(_why)}])
+    print(_why, flush=True)
+except Exception as _why:
+    _ms_failed(_why)
 finally:
+    if _ms_stop is not None:
+        _ms_stop.finished()
+    if _ms_charts is not None:
+        try:
+            _ms_charts.run_ended()
+        except Exception as _e:
+            _log(f"couldn't put matplotlib back: {type(_e).__name__}: {_e}")
+    # The terminal's manim starts from manim's own settings, not this run's.
+    _ms_session = getattr(sys.modules.get('manim'), '_ms_session', None)
+    if _ms_session is not None and _ms_session.user == 'app':
+        _ms_session.user = None
+        try:
+            _ms_session.restore()
+        except Exception:
+            traceback.print_exc()
+    # What the script made — arrays, scenes, models — goes now, not when the
+    # next run starts.
+    sys.modules.pop('__manimstudio_script__', None)
+    _ms_script = _ms_names = _scene_classes = _scene_cls = _auto_scene = _obj = None
+    import gc as _ms_gc
+    _ms_gc.collect()
     sys.stdout, sys.stderr = _old_stdout, _old_stderr
+try:
+    # For the terminal, to draw again below this run's log.
+    __codebench_prompt = sys.modules['manimstudio_shell'].waiting_prompt()
+except Exception:
+    pass
 __codebench_stdout = _out_stream.getvalue()
 __codebench_stderr = _err_stream.getvalue()
 _out_stream.close()
 _err_stream.close()
-# Diagnostic — log final value of __codebench_plot_path so we can tell
-# from log.txt whether Swift's empty read is "Python never set it" vs
-# "Swift looked at the wrong dict". Goes to NSLog (Xcode console) via
-# sys.__stderr__ AND to the captured stdout, so it shows up either
-# in Xcode or appended to the user's terminal output.
-try:
-    import sys as _diag_sys
-    # Read three ways:
-    #  (a) free variable      — what the auto-render assignment wrote to
-    #  (b) main.__dict__[…]   — what Swift's getGlobalString reads
-    #  (c) main module identity — confirms (a) and (b) point to the same dict
-    _free = repr(__codebench_plot_path) if "__codebench_plot_path" in dir() or True else "<missing>"
-    _md = _diag_sys.modules.get("__main__")
-    _md_dict_path = repr(getattr(_md, "__codebench_plot_path", "<MISSING-FROM-MAIN>"))
-    _md_id = hex(id(_md.__dict__)) if _md else "<no main>"
-    _diag_msg = (
-        f"[diag] free={_free}  main.dict={_md_dict_path}  "
-        f"main.dict_id={_md_id}"
-    )
-    # __stderr__ may be the closed iOS-bundle fd (Errno 5) — keep it
-    # best-effort so we don't drown the captured stdout in a red-herring
-    # OSError trace at the very end of the run. We DON'T also print to
-    # stdout here: stdout flows into the user-visible terminal, and
-    # this diagnostic is purely for Xcode-console post-mortem when the
-    # path probe came back empty. The Swift-side filter that drops
-    # `[diag] …` lines didn't catch this one because it was emitted
-    # outside the runTapped streaming pipeline (during runtime init),
-    # so the surest way to keep it out of the terminal is just not to
-    # print to stdout at all.
-    try:
-        _diag_sys.__stderr__.write(_diag_msg + "\\n")
-        _diag_sys.__stderr__.flush()
-    except OSError:
-        pass
-except Exception as _de:
-    try:
-        _diag_sys.__stderr__.write(
-            f"[diag] FAILED: {type(_de).__name__}: {_de}\\n")
-        _diag_sys.__stderr__.flush()
-    except OSError:
-        pass
 """
 }

@@ -1,7 +1,15 @@
+import Combine
 import Foundation
 import UIKit
 import WebKit
 import Darwin  // for open(), write(), close(), strlen, O_WRONLY/O_APPEND/O_CREAT
+
+/// What the LaTeX engine is doing, for the badge in the header.
+final class LaTeXStatus: ObservableObject {
+    enum State: String { case unloaded, loading, ready, failed }
+    static let shared = LaTeXStatus()
+    @Published fileprivate(set) var state = State.unloaded
+}
 
 /// BusyTeX-WASM-based LaTeX runner (upstream busytex, TL 2023, pdftex
 /// 1.40.25). Compiles `.tex` → `.pdf` offline inside a hidden WKWebView.
@@ -105,11 +113,12 @@ import Darwin  // for open(), write(), close(), strlen, O_WRONLY/O_APPEND/O_CREA
         appendToEngineLog("unloading the engine (\(reason))")
         cancelIdleRelease()
         webView?.navigationDelegate = nil
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "latexLog")
+        webView?.configuration.userContentController.removeAllScriptMessageHandlers()
         webView?.stopLoading()
         webView = nil
         isLoaded = false
         warming = false
+        LaTeXStatus.shared.state = .unloaded
     }
 
     /// Called with the editor's code at launch and whenever it changes:
@@ -249,6 +258,7 @@ import Darwin  // for open(), write(), close(), strlen, O_WRONLY/O_APPEND/O_CREA
 
         let ucc = WKUserContentController()
         ucc.add(self, name: "latexLog")
+        ucc.add(self, name: "latexState")
         config.userContentController = ucc
 
         let wv = WKWebView(frame: .zero, configuration: config)
@@ -949,8 +959,11 @@ import Darwin  // for open(), write(), close(), strlen, O_WRONLY/O_APPEND/O_CREA
 extension BusytexEngine: WKScriptMessageHandler {
     func userContentController(_ ucc: WKUserContentController,
                                didReceive message: WKScriptMessage) {
-        guard message.name == "latexLog",
-              let msg = message.body as? String else { return }
+        guard let msg = message.body as? String else { return }
+        if message.name == "latexState" {
+            LaTeXStatus.shared.state = LaTeXStatus.State(rawValue: msg) ?? .unloaded
+            return
+        }
         NSLog("[Busytex/JS] \(msg)")
         appendToEngineLog(msg)
         emitProgress(msg)
@@ -983,7 +996,12 @@ extension BusytexEngine: WKNavigationDelegate {
     private func handleNavigationFailure(_ reason: String) {
         NSLog("[Busytex] \(reason)")
         appendToEngineLog(reason)
+        // The next use starts over with a new page.
+        webView?.navigationDelegate = nil
+        webView = nil
         isLoaded = false
+        warming = false
+        LaTeXStatus.shared.state = .failed
         // Drain queued whenReady callbacks — they'll hit the
         // `self.webView == nil`? no, webView is non-nil but the page
         // never loaded; invoking them lets their own guard fail. Each
@@ -1003,6 +1021,8 @@ extension BusytexEngine: WKNavigationDelegate {
         NSLog("[Busytex] WebContent process terminated — reloading host")
         appendToEngineLog("WebContent process terminated (memory pressure?) — reloading")
         isLoaded = false
+        warming = false
+        LaTeXStatus.shared.state = .unloaded
         pendingLoadCallbacks.removeAll()
         failAllInflight(-7, "busytex WebContent process terminated mid-compile")
         // Reload the host so the next compile recovers.

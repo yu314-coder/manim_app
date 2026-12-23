@@ -65,20 +65,35 @@
   var initPromise = null;
   var pendingCompile = null;  // { resolve, reject } while a compile is in flight
 
+  // For the LaTeX badge in the app's header.
+  function sendState(state) {
+    try { window.webkit.messageHandlers.latexState.postMessage(state); } catch (_) {}
+  }
+
   function ensureWorker() {
     if (ready) return Promise.resolve();
     if (initPromise) return initPromise;
     initPromise = new Promise(function (resolve, reject) {
       sendLog("[busytex] spawning worker…");
+      sendState("loading");
+      // Not kept as it is: the next compile starts a new one.
+      function fail(e) {
+        if (worker) worker.terminate();
+        worker = null;
+        initPromise = null;
+        sendState("failed");
+        reject(e);
+      }
       try {
         worker = new Worker(WORKER_URL);
       } catch (e) {
         sendLog("[busytex] Worker() threw: " + e);
-        reject(e);
+        fail(e);
         return;
       }
       worker.onerror = function (ev) {
         sendLog("[busytex] worker error: " + (ev.message || ev));
+        if (!ready) fail(new Error(ev.message || "the worker didn't start"));
       };
       worker.onmessage = function (ev) {
         var data = ev.data || {};
@@ -107,6 +122,7 @@
           var versions = data.initialized || {};
           var names = Object.keys(versions);
           sendLog("[busytex] ready — applets: " + names.join(", "));
+          sendState("ready");
           resolve();
           return;
         }
@@ -115,8 +131,8 @@
           if (pendingCompile) {
             var pc = pendingCompile; pendingCompile = null;
             pc.resolve({ status: -1, log: String(data.exception), pdfBase64: "" });
-          } else {
-            reject(new Error(String(data.exception)));
+          } else if (!ready) {
+            fail(new Error(String(data.exception)));
           }
           return;
         }

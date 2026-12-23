@@ -42,8 +42,8 @@ def install(shell_module):
                  _fix_documents_paths, _fix_missing_imports, _fix_debug, _fix_markdown,
                  _fix_http_fetch, _limit_git, _fit_test_libs, _offline_pip,
                  _fit_own_commands,
-                 _fit_benchmarks, _wrap_run_line, _fix_prompt_user,
-                 _defer_inline_backends, _quiet_manim_version_check):
+                 _fit_benchmarks, _accept_pipes, _wrap_run_line, _fix_prompt_user,
+                 _defer_inline_backends, _fit_progress_bars, _manim_command):
         try:
             step()
         except Exception as e:
@@ -869,10 +869,8 @@ def _fit_benchmarks():
         if path.lower().endswith(".html"):
             return
         try:
-            signals = os.path.join(tempfile.gettempdir(), "latex_signals")
-            os.makedirs(signals, exist_ok=True)
-            with open(os.path.join(signals, "preview_request.txt"), "w", encoding="utf-8") as f:
-                f.write(path)
+            from manimstudio_charts import quick_look
+            quick_look(path)
         except OSError:
             pass
 
@@ -961,6 +959,269 @@ def _expand(line):
     return "".join(out)
 
 
+# ── Joined commands ───────────────────────────────────────────────────
+#
+# The shell runs a line as one command, though its own help for tr and uniq
+# shows them in a pipe: `echo hi | tr a-z A-Z` printed "hi | tr a-z A-Z", and
+# `ls > files.txt` looked for folders called ">" and "files.txt". These join
+# commands the way sh does.
+
+_JOINTS = ("&&", "||", ">>", ";", "|", ">", "<")
+# These take code or a sum, in which the signs mean something else.
+_TAKE_CODE = {"js", "node", "bc"}
+# These read a file but not standard input, so a pipe gives them a file.
+_NEED_A_FILE = ("base64", "cat", "head", "hexdump", "less", "markdown", "md",
+                "more", "tail", "xxd")
+_COLOUR = re.compile(r"\x1b\[[0-9;?]*[@-~]")
+_WORD = re.compile(r"""\s*((?:[^\s"'\\]|\\.|"(?:\\.|[^"\\])*"|'[^']*')+)""")
+
+_incoming = None  # the text a pipe brings to the command being run
+
+
+class _Enough(BaseException):
+    """Ends a command whose reader has all it wants (`yes | head`)."""
+
+
+class _Command:
+    """One command of a joined line, and where its input and output go."""
+
+    def __init__(self, after, text):
+        self.after = after  # ";", "&&", "||", "|" or "" for the first
+        self.text = text
+        self.reads = self.writes = self.errors = None
+        self.adds = False
+
+
+def _pieces(line):
+    """The line cut at the joints outside quotes, as (joint, what follows)."""
+    out, joint, start, i, quote = [], "", 0, 0, ""
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        else:
+            found = next((j for j in _JOINTS if line.startswith(j, i)), None)
+            if found:
+                out.append((joint, line[start:i]))
+                joint, i = found, i + len(found)
+                start = i
+                continue
+        i += 1
+    out.append((joint, line[start:]))
+    return out
+
+
+def _joined(sh, line):
+    """The commands of a joined line; None for a single command, or Python."""
+    import shlex
+    words = line.split(maxsplit=2)
+    head = sh.aliases.get(words[0], words[0]).split(maxsplit=1)[0] if words else ""
+    if head not in _shell.BUILTINS or head in _TAKE_CODE:
+        return None
+    if len(words) > 1 and words[1] in getattr(_shell, "_PY_OPERATORS", ()):
+        return None  # `cat = 5; dog = 6`
+    if "$(" in line or "`" in line or "<<" in line:
+        return None  # not done here
+    pieces = _pieces(line)
+    if len(pieces) == 1:
+        return None
+    commands = []
+    for joint, text in pieces:
+        if joint not in (">", ">>", "<"):
+            commands.append(_Command(joint, text))
+            continue
+        command, errors, both = commands[-1], False, False
+        before = command.text
+        if joint != "<" and before[-1:] in ("1", "2", "&") and before[-2:-1] in ("", " "):
+            errors, both = before[-1] == "2", before[-1] == "&"
+            command.text = before[:-1]
+        if text[:2] in ("&1", "&2"):  # errors already go where the rest goes
+            command.text += text[2:]
+            continue
+        target = _WORD.match(text)
+        if target is None:
+            raise SyntaxError(f"no file after {joint}")
+        name = os.path.expanduser(shlex.split(_expand(target.group(1)))[0])
+        command.text += " " + text[target.end():]
+        if joint == "<":
+            command.reads = name
+        else:
+            command.adds = joint == ">>"
+            if errors or both:
+                command.errors = name
+            if not errors:
+                command.writes = name
+    if not commands[-1].text.strip() and commands[-1].after == ";":
+        commands.pop()
+    for command in commands:
+        if not command.text.strip():
+            raise SyntaxError(f"no command next to {command.after or commands[1].after}")
+    return commands
+
+
+def _run_joined(sh, commands):
+    went_well, i = True, 0
+    while i < len(commands):
+        j = i + 1
+        while j < len(commands) and commands[j].after == "|":
+            j += 1
+        after = commands[i].after
+        if not (after == "&&" and not went_well or after == "||" and went_well):
+            went_well, stopped = _run_pipeline(sh, commands[i:j])
+            if stopped:  # Ctrl-C ends the whole line
+                return
+        i = j
+
+
+def _run_pipeline(sh, commands):
+    """Runs commands joined by |. Returns whether the last one went well and
+    whether the user stopped it."""
+    import io
+    global _incoming
+    outer, text, watch = _incoming, None, None
+    # Commands here say that they failed only by what they print, on standard
+    # output like the rest: their name in red.
+    error_line = re.compile(re.escape(RED) + r"[\w.+-]+:.*", re.S)
+    failed = re.compile(re.escape(RED) + r"[\w.+-]+:|Traceback \(most recent call last\)"
+                                         r"|exited with code|exited:")
+
+    class Watch:
+        """sys.stdout or sys.stderr that notes how the command went."""
+        went_well, stopped = True, False
+
+        def __init__(self, stream, limit=None):
+            self._stream, self._left = stream, limit
+
+        def write(self, s):
+            if failed.search(s):
+                watch.went_well = False
+            if "^C" in s and s.strip() == f"{YLW}^C{RESET}":
+                watch.stopped = True
+            n = self._stream.write(s)
+            if self._left is not None:
+                self._left -= len(s)
+                if self._left < 0:
+                    raise _Enough
+            return n
+
+        def __getattr__(self, name):
+            return getattr(self._stream, name)
+
+    for n, command in enumerate(commands):
+        last = n == len(commands) - 1
+        real = sys.stdin, sys.stdout, sys.stderr
+        files = []
+        try:
+            if command.reads:
+                with open(command.reads, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            # Opened before the command runs, as sh does.
+            for name in (command.writes, command.errors):
+                files.append(open(name, "a" if command.adds else "w", encoding="utf-8")
+                             if name else None)
+        except OSError as e:
+            print(f"{RED}{e.filename}:{RESET} {e.strerror}")
+            for f in files:
+                if f:
+                    f.close()
+            return False, False
+        caught = None
+        if command.writes or command.errors or not last:
+            caught = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="replace",
+                                      newline="", write_through=True)
+        wants_little = not last and commands[n + 1].text.split()[0] == "head"
+        watch = Watch(caught or real[1], 1 << 20 if wants_little else None)
+        sys.stdout, sys.stderr = watch, Watch(files[1] or real[2])
+        _incoming = text
+        if text is not None:
+            sys.stdin = io.TextIOWrapper(io.BytesIO(text.encode("utf-8", "replace")), encoding="utf-8")
+        try:
+            sh.run_line(command.text.strip())
+        except _Enough:
+            pass
+        finally:
+            _incoming = outer
+            sys.stdin, sys.stdout, sys.stderr = real
+            if caught is not None:
+                # What it wrote goes into the pipe or the file, its errors
+                # to the terminal or to a file of their own.
+                wrote, wrong = [], []
+                for one in caught.buffer.getvalue().decode("utf-8", "replace").splitlines(keepends=True):
+                    (wrong if error_line.match(one) else wrote).append(one)
+                text, wrong = "".join(wrote), "".join(wrong)
+                if files[1]:
+                    files[1].write(_COLOUR.sub("", wrong))
+                else:
+                    real[1].write(wrong)
+                if files[0]:
+                    files[0].write(_COLOUR.sub("", text))
+                    text = ""
+                elif last:
+                    real[1].write(text)
+                else:
+                    text = _COLOUR.sub("", text)
+            for f in files:
+                if f:
+                    f.close()
+        if watch.stopped:
+            return False, True
+    return watch.went_well, False
+
+
+def _grep_in_pipe(argv, text):
+    """grep [-i] [-v] [-n] [-c] [-w] [-F] PATTERN, on what a pipe brings."""
+    flags = "".join(a[1:] for a in argv if a.startswith("-"))
+    patterns = [a for a in argv if not a.startswith("-")]
+    if len(patterns) != 1:
+        print(f"{RED}grep:{RESET} usage in a pipe: grep [-ivncwF] PATTERN")
+        return
+    pattern = re.escape(patterns[0]) if "F" in flags else patterns[0]
+    try:
+        regex = re.compile(rf"\b(?:{pattern})\b" if "w" in flags else pattern,
+                           re.IGNORECASE if "i" in flags else 0)
+    except re.error as e:
+        print(f"{RED}grep:{RESET} {patterns[0]}: {e}")
+        return
+    hits = [(n, line) for n, line in enumerate(text.splitlines(), 1)
+            if bool(regex.search(line)) != ("v" in flags)]
+    if "c" in flags:
+        print(len(hits))
+        return
+    for n, line in hits:
+        print(f"{GRN}{n}{RESET}:{line}" if "n" in flags else line)
+
+
+def _accept_pipes():
+    def from_a_file(original):
+        @functools.wraps(original)
+        def command(sh, argv):
+            if _incoming is None:
+                return original(sh, argv)
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "stdin")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(_incoming)
+                return original(sh, [*argv, path])
+        return command
+
+    def grep(original):
+        @functools.wraps(original)
+        def command(sh, argv):
+            if _incoming is None:
+                return original(sh, argv)
+            return _grep_in_pipe(argv, _incoming)
+        return command
+
+    for name in _NEED_A_FILE:
+        _wrap(name, from_a_file)
+    _wrap("grep", grep)
+
+
 def _wrap_run_line():
     # The shell tokenizes with shlex, which doesn't expand variables, so
     # `echo $HOME` printed "$HOME". Lines for shell commands are expanded
@@ -970,10 +1231,25 @@ def _wrap_run_line():
     run_line = shell_class.run_line
 
     @functools.wraps(run_line)
+    def counted_run_line(self, line):
+        global _running
+        _running += 1
+        try:
+            return adjusted_run_line(self, line)
+        finally:
+            _running -= 1
+
     def adjusted_run_line(self, line):
         if not self.pending:
             if _refuse_unsupported(line):
                 return
+            try:
+                joined = _joined(self, line)
+            except (SyntaxError, ValueError) as e:
+                print(f"{RED}syntax error:{RESET} {e}")
+                return
+            if joined is not None:
+                return _run_joined(self, joined)
             if "$" in line:
                 words = line.split(maxsplit=1)
                 head = words[0] if words else ""
@@ -982,10 +1258,22 @@ def _wrap_run_line():
                     line = _expand(line)
         return run_line(self, line)
 
-    shell_class.run_line = adjusted_run_line
+    shell_class.run_line = counted_run_line
 
 
 # ── Prompt ────────────────────────────────────────────────────────────
+
+_running = 0  # command lines being run; one can run another
+
+
+def waiting_prompt():
+    """The prompt, if the terminal is waiting at it; else "". A render's log
+    goes to the same window, and the app draws the prompt again below it."""
+    sh = getattr(_shell, "shell", None)
+    if sh is None or _running:
+        return ""
+    return sh.ps2() if sh.pending else sh.prompt()
+
 
 def _fix_prompt_user():
     # The prompt read "codebench@<host>": the shell's fallback when USER and
@@ -1001,25 +1289,72 @@ def _fix_prompt_user():
         sh.user = "mobile"
 
 
-# ── manim's PyPI check ────────────────────────────────────────────────
+# ── The manim command ─────────────────────────────────────────────────
 
-def _quiet_manim_version_check():
-    # The `manim` command runs manim's CLI, which ends every render by
-    # asking pypi.org for the latest version and then suggests
-    # `pip install -U manim` — a network request the app doesn't need
-    # and advice that can't be followed here (manim is bundled). Turn
-    # that check off once manim is loaded, before the command runs.
+def _manim_command():
+    # The `manim` command shares one interpreter, and so one set of manim
+    # settings, with the app's Render. Each command starts from manim's own
+    # settings, as it would in a new process (an earlier `--format gif`
+    # doesn't stick), and it doesn't run while the app is rendering.
+    #
+    # Its CLI ends every render by asking pypi.org for the latest version and
+    # then suggests `pip install -U manim` — a network request the app
+    # doesn't need and advice that can't be followed here (manim is bundled).
+    # That check is off.
+    def remember(manim):
+        from manimstudio_output import Session
+        manim._ms_session = Session(manim)
+        import manimstudio_gpu
+        manimstudio_gpu.install(manim)
+    after_import("manim", remember, key="session")
+
     def make(original):
         @functools.wraps(original)
         def manim_cmd(sh, argv):
             try:
                 import manim
-                manim.config.notify_outdated_version = False
+                session = manim._ms_session
             except Exception:
-                pass
-            return original(sh, argv)
+                return original(sh, argv)
+            if session.user == "app":
+                print("manim: the app is rendering. Wait for it to finish, or tap Stop.")
+                return
+            session.user = "terminal"
+            try:
+                session.restore()
+                manim.config.notify_outdated_version = False
+                return original(sh, argv)
+            finally:
+                session.restore()
+                session.user = None
         return manim_cmd
     _wrap("manim", make)
+
+
+# ── Progress bars ─────────────────────────────────────────────────────
+
+def _fit_progress_bars():
+    """tqdm asks for the terminal's width on the systems it knows, and iOS
+    isn't one. A bar too long for its line can't be redrawn in place: on a
+    phone every update left a piece of it in the render log."""
+    def size(_file):
+        columns = int(os.environ.get("COLUMNS") or 80)
+        return min(columns - 1, 90), int(os.environ.get("LINES") or 24) - 1
+
+    def fit(std):
+        std._screen_shape_wrapper = lambda: size
+        meter = std.tqdm.format_meter
+
+        def format_meter(n, total, elapsed, **kw):
+            if total and (kw.get("ncols") or 99) < 70 and kw.get("prefix") and not kw.get("bar_format"):
+                # The name last: its end is what doesn't fit.
+                kw["prefix"] = kw["prefix"].rstrip(": ")
+                kw["bar_format"] = "{percentage:3.0f}%|{bar:8}| {n_fmt}/{total_fmt} {desc}"
+            return meter(n, total, elapsed, **kw)
+
+        std.tqdm.format_meter = staticmethod(format_meter)
+
+    after_import("tqdm.std", fit, key="width")
 
 
 # ── Inline plots without the start-up cost ────────────────────────────
@@ -1076,50 +1411,26 @@ class _ThenCall:
 
 
 def _defer_inline_backends():
-    """codebench_inline (python-ios-lib) shows plt.show(), fig.show() and
-    plotly figures inline, but sets that up by importing matplotlib,
-    pyplot and plotly when the shell starts: ~3.5 s of every launch, for
-    libraries most sessions never touch. Run its own set-up instead at
-    the moment the code imports them — the same patches, in the same
-    order, before the code can call show()."""
-    import importlib.util
-    import codebench_inline as cbi
+    """codebench_inline (python-ios-lib) imports matplotlib, pyplot and plotly
+    when the shell starts, to catch their show(): ~3.5 s of every launch, for
+    libraries most sessions never touch. manimstudio_charts does that instead,
+    at the moment the code imports them."""
+    import codebench_inline
+    import manimstudio_charts
 
-    hooks = {}  # module name → callback
-    install_mpl = getattr(cbi, "_install_matplotlib", None)
-    install_plotly = getattr(cbi, "_install_plotly", None)
+    manimstudio_charts.install()
+    codebench_inline._install_matplotlib = lambda: True
+    codebench_inline._install_plotly = lambda: True
 
-    if install_mpl and "matplotlib" not in sys.modules \
-            and importlib.util.find_spec("matplotlib") is not None:
-        def on_matplotlib(mpl):
-            # As the original does before pyplot loads: headless backend.
-            mpl.use("Agg", force=True)
+    # The shell lists what install() returns, "inline backend active: …",
+    # above the first prompt.
+    install = codebench_inline.install
 
-        def on_figure(figure_module):
-            # fig.show() with pyplot never imported: set up on first use
-            # (importing pyplot from inside figure's own import would see
-            # a half-loaded module).
-            plain_show = figure_module.Figure.show
-
-            def show(self, *args, **kwargs):
-                install_mpl()
-                if figure_module.Figure.show is show:
-                    return plain_show(self, *args, **kwargs)
-                return figure_module.Figure.show(self, *args, **kwargs)
-            figure_module.Figure.show = show
-
-        hooks["matplotlib"] = on_matplotlib
-        hooks["matplotlib.figure"] = on_figure
-        hooks["matplotlib.pyplot"] = lambda _plt: install_mpl()
-        cbi._install_matplotlib = lambda: True
-
-    if install_plotly and "plotly" not in sys.modules \
-            and importlib.util.find_spec("plotly") is not None:
-        hooks["plotly.io"] = lambda _pio: install_plotly()
-        cbi._install_plotly = lambda: True
-
-    for name, callback in hooks.items():
-        after_import(name, callback, key="inline")
+    @functools.wraps(install)
+    def quietly(*args, **kwargs):
+        install(*args, **kwargs)
+        return {}
+    codebench_inline.install = quietly
 
 
 _after_import_finder = None
@@ -1128,9 +1439,7 @@ _after_import_finder = None
 def after_import(name, callback, key=None):
     """Call `callback(module)` once `name` has been imported — at once if
     it already has been. A pending callback with the same `key` is
-    replaced. Used by the run prelude (PythonRuntime.swift) so each script
-    installs its matplotlib / plotly show() hooks only if it imports
-    them."""
+    replaced."""
     global _after_import_finder
     module = sys.modules.get(name)
     if module is not None and not getattr(getattr(module, "__spec__", None), "_initializing", False):

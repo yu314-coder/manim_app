@@ -407,13 +407,10 @@ struct HelpSheet: View {
         }
     }
 
-    /// Same path the Apple Pencil sketch uses: EditorPane inserts at the
-    /// cursor. Then bring the Workspace forward so the result is visible.
+    /// The Workspace inserts it at the cursor, and comes forward.
     private func insert(_ s: HelpSnippet) {
         NotificationCenter.default.post(name: .editorInsertCode, object: nil,
                                         userInfo: ["code": s.code + "\n\n"])
-        NotificationCenter.default.post(name: .menuViewTab, object: nil,
-                                        userInfo: ["tab": "workspace"])
         Haptics.impact(.light)
         dismiss()
     }
@@ -493,7 +490,7 @@ enum HelpContent {
         HelpNewItem(icon: "function", title: "Equations drawn like on a desktop",
              body: "MathTex and Tex formulas are now real vector shapes: Write draws them stroke by stroke, Transform morphs one formula into another, and set_color_by_tex and TransformMatchingTex find each part. A formula you've rendered before comes back at once."),
         HelpNewItem(icon: "bolt", title: "Faster renders",
-             body: "Renders are faster, most of all at 4K and 8K: a pause (wait) is no longer encoded frame by frame, frames are prepared on several cores, large images only cost the area they cover, and with GPU acceleration on, shapes are drawn faster and use less memory."),
+             body: "Renders are faster, most of all at 4K and 8K: a pause (wait) is no longer encoded frame by frame, frames are prepared on several cores, large images only cost the area they cover, and with GPU acceleration on, frames of 4K and larger are drawn with Metal."),
         HelpNewItem(icon: "sparkles.rectangle.stack", title: "A new Gallery",
              body: "Six fresh scenes to start from: the Pythagorean rearrangement proof, Fourier epicycles drawing a square wave, a rotating 3D surface, a breadth-first search spreading across a grid, a unit-circle sine trace and an animated title. Each card's preview is a real render of the code it loads."),
     ]
@@ -510,41 +507,41 @@ enum HelpContent {
 
     static let guide: [HelpTopic] = [
         HelpTopic(title: "Getting started",
-             body: "Write Python in **Workspace**: one or more `class MyScene(Scene):` classes with a `construct(self)` method. Tap **Render** or **Preview**; the video appears in the preview pane and progress streams into the terminal. The **Gallery** has six ready-made scenes to start from."),
+             body: "Write Python in **Workspace**: one or more `class MyScene(Scene):` classes with a `construct(self)` method. Tap **Render** or **Preview**; the video appears in the preview pane and progress streams into the terminal. If something is wrong, a bar above the code says what; tap it to go to the line. The **Gallery** has six ready-made scenes to start from."),
         HelpTopic(title: "Render vs Preview",
-             body: "Render uses the Final settings (default 1080p at 30 fps). Preview uses its own Quick Preview quality (default 480p at 15 fps) so you can iterate fast — raise it in the right sidebar when you need a closer look. Preview always makes an mp4."),
+             body: "Render uses the Final settings (default 1080p at 30 fps). Preview uses its own Quick Preview quality (default 480p at 15 fps) so you can iterate fast — raise it in the right sidebar when you need a closer look. Preview always makes an mp4, and only the latest five previews are kept. Final renders stay until you delete them."),
         HelpTopic(title: "Scene picker",
              body: "When the file has more than one Scene class, the menu next to Render picks one. **All scenes** renders every Scene subclass in source order."),
         HelpTopic(title: "Quality and size",
-             body: "Final quality runs from 480p to 14K, plus **Custom** width × height with 9:16, 1:1, 4:5 and 16:9 shortcuts. Custom has no upper limit; sizes are rounded to even numbers, which video encoding requires. Everything above 4K is heavy on memory — keep an eye on the RAM meter."),
+             body: "Final quality runs from 480p to 14K, plus **Custom** width × height with 9:16, 1:1, 4:5 and 16:9 shortcuts. Sizes are rounded to even numbers, which video encoding requires. How large a video can get depends on the device: the note under **Encoder** in Controls says what yours will use, or that it can't. Everything above 4K is heavy on memory — keep an eye on the RAM meter."),
         HelpTopic(title: "Encoding",
-             body: "**Controls → Encoding → Encoder**: Auto uses the hardware — H.264, or HEVC for sizes H.264 can't take — and falls back to software MPEG-4, which can't encode frames wider or taller than 8191 pixels. **Queue depth** is how many finished frames may wait for the encoder; Auto sizes it to the memory budget, and deeper queues use more memory."),
+             body: "**Controls → Encoding → Encoder**: Auto uses the hardware — H.264, or HEVC for sizes H.264 can't take — and falls back to software MPEG-4, which can't encode frames wider or taller than 8190 pixels. **Queue depth** is how many finished frames may wait for the encoder; Auto sizes it to the memory budget, and deeper queues use more memory."),
         HelpTopic(title: "Stopping a render",
              body: "Tap **Stop** (⌘.). It shows *Stopping…* right away and the render ends within moments, even during slow setup before the first frame. A single long step — one very large drawing or matrix operation — has to finish first."),
         HelpTopic(title: "GPU button (lightning)",
-             body: "Turns on Metal-accelerated drawing and hardware video encoding. It mostly speeds up the encode; the per-frame Python math usually dominates, so lowering the frame rate or resolution saves more time. Off uses CPU drawing and the software encoder."),
+             body: "Draws frames of 4K and larger with Metal, which saves up to half the drawing time in scenes with many or large shapes. Smaller frames are drawn just as quickly by the CPU, and so are all frames while the app is in the background, where iOS doesn't allow the GPU. Much of a render is manim's own Python math, so a lower frame rate or resolution saves more time. The video encoder is chosen separately, in **Controls → Encoding**."),
         HelpTopic(title: "Output formats",
-             body: "Final Render can make **mp4** (video), **mov** (transparent background, for compositing over other footage), **gif** (looping animation) or **html** (a self-contained player page)."),
+             body: "Final Render can make **mp4** (video), **mov** (transparent background in HEVC with alpha, for putting over other footage or slides), **gif** (looping animation) or **html** (a self-contained player page). A scene without any animation gives a picture (PNG)."),
         HelpTopic(title: "Presenting",
-             body: "**Present** (⌥⌘P) plays a render full-screen on a loop. The stack button lists every earlier render, each labelled with its resolution, codec, frame rate, length and data rate. To show it on a TV or projector, use AirPlay or HDMI screen mirroring."),
+             body: "**Present** (⌥⌘P) plays a render full-screen on a loop. The stack button lists every earlier video, each labelled with its resolution, codec, frame rate, length and data rate. To show it on a TV or projector, use AirPlay or HDMI screen mirroring."),
         HelpTopic(title: "Sketching with Apple Pencil",
              body: "On iPad, the scribble button in the header opens a canvas. Draw circles, rectangles, polygons, lines or curves, and they come back as editable Manim code at the cursor."),
         HelpTopic(title: "Command palette",
              body: "**⇧⌘P** opens a searchable list of every command — the quickest way around with a keyboard."),
         HelpTopic(title: "LaTeX (Tex / MathTex)",
-             body: "Manim's `Tex` and `MathTex` run through busytex. Single-formula math mode is reliable; full-document LaTeX is gated pending a newer pdftex build."),
+             body: "Manim's `Tex` and `MathTex` are typeset by a LaTeX built into the app, without a connection. It loads by itself when your code uses it, which takes a few seconds the first time; on iPad, the **LaTeX** badge in the header shows how it's doing. A formula you've rendered before comes back at once. Whole documents compile with `pdflatex` in the terminal."),
         HelpTopic(title: "The terminal",
-             body: "The terminal in Workspace is a shell with over 100 commands — type `help`. `js` runs JavaScript; `pdflatex` and `tex` compile LaTeX and plain TeX, and the PDF opens in a preview. To download a file use `wget <url>` or `curl -L -o <file> <url>`; plain `curl <url>` shows the start of the response."),
+             body: "The terminal in Workspace is a shell with over 100 commands — type `help`. Commands can be joined: `|` hands the output to the next one, `>` and `>>` write it to a file, and `;`, `&&` and `||` run one after the other. `js` runs JavaScript; `pdflatex` and `tex` compile LaTeX and plain TeX, and the PDF opens in a preview. To download a file use `wget <url>` or `curl -L -o <file> <url>`; plain `curl <url>` shows the start of the response."),
         HelpTopic(title: "Typing on the on-screen keyboard",
              body: "A row of extra keys sits above the keyboard. In the terminal: **esc**, **ctrl** (tap it, then a letter), tab to complete, ^C to interrupt, ^D, ^L to clear the screen, ^U to clear the line, arrows for history, and the shell's symbols. In the editor: indent and outdent, the brackets, colon and other symbols Python needs (brackets close themselves), undo, redo, completion, comment and arrows. Swipe the symbols sideways for more keys; on an iPhone they have a row of their own, with the other keys fixed below. The editor's **ctrl** key works the same way: tap it, then A to select all, C to copy, X to cut, V to paste, Z to undo, Y to redo, F to find or / to comment a line. In the editor, Return always starts a new line; to take a suggestion, tap it in the list or tap the indent key. To paste code from another app, tap the **Paste** key (the clipboard, next to the indent keys in the editor and after tab in the terminal); iOS may ask to allow pasting, and Settings → Apps → ManimStudio → Paste from Other Apps → Allow stops it asking. The editor's row also has copy, cut and select all."),
         HelpTopic(title: "Rendering in the background",
              body: "On iOS and iPadOS 26 a render keeps going after you switch apps: a Live Activity shows the scene, the animation it's on and its progress (\"typesetting a formula…\" while a formula compiles). It runs slower in the background. On some iOS 26 versions, locking the screen pauses it until you unlock.\n\niOS can end the background time: when you tap **Cancel** in the Live Activity, or when the device needs its resources back. The render then pauses rather than stops, and carries on when you return to ManimStudio; tap **Stop** there to end it. Coming back also switches background rendering back on, so you can leave again.\n\niOS closes background apps outright when it needs memory. A render caught by that is lost, and the terminal says so when you reopen ManimStudio; for very heavy renders, keep the app open or lower the quality.\n\niOS may not let an app in the background use the hardware video encoder. The render then carries on with the software encoder, and the pieces are joined into one video at the end, with the hardware encoder if you're back by then. Above 8190 pixels the software encoder can't write the final video, so the Live Activity asks you to open ManimStudio to finish it.\n\nA notification tells you when a render has finished, needs the app, or was paused. Before iOS 26 the app gets about 30 seconds after you leave; the render then pauses until you return, so keep ManimStudio open for long renders."),
         HelpTopic(title: "Saving a render",
-             body: "When a Final render finishes, a sheet offers **Save to Files…** (any format and any size, to any folder, iCloud Drive included), **Save to Photos** (videos and images) and **Share…**. Photos can turn down a video this device can't play back, such as a very large one; Files always takes it. The original stays in `ToolOutputs` whichever you pick."),
+             body: "When a Final render finishes, a sheet offers **Save to Files…** (any format and any size, to any folder, iCloud Drive included), **Save to Photos** (videos and images) and **Share…**. Photos can turn down a video this device can't play back, such as a very large one; Files always takes it. The original stays in History whichever you pick."),
         HelpTopic(title: "Where outputs land",
-             body: "`Documents/ToolOutputs/<run>/videos/<resolution>/<scene>.mp4` — in the Files app under **On My iPad → ManimStudio**. The History tab lists them too."),
+             body: "The History tab lists every render and preview. In the Files app they are under **On My iPad** (or On My iPhone) **→ ManimStudio → ToolOutputs**, each in a folder of its own."),
         HelpTopic(title: "Workspace, Assets, History",
-             body: "Workspace is the folder the shell starts in. Assets is for files you import (images, audio, fonts). History lists every render with a thumbnail, share and delete."),
+             body: "Workspace is the folder the shell starts in. Assets is for files you import. A scene finds them by name: `ImageMobject(\"photo.png\")`, `SVGMobject(\"logo.svg\")`, `self.add_sound(\"music.mp3\")`, or `\"folder/photo.png\"` for one in a folder. Hold a file there to insert its code into the editor; the picture button above the editor does the same with a photo from your library. History lists every render with a thumbnail, share and delete."),
         HelpTopic(title: "Packages tab",
              body: "Lists every bundled Python package — name, version, category, short description. Fully offline; filter by category or search."),
         HelpTopic(title: "Appearance",
@@ -620,6 +617,18 @@ enum HelpContent {
                         self.play(Write(t))
                         self.wait(1)
                 """),
+            HelpSnippet(name: "Bold, italic and colored words", code: """
+                from manim import *
+
+                class Words(Scene):
+                    def construct(self):
+                        title = Text("bold, italic and yellow", t2w={"bold": BOLD},
+                                     t2s={"italic": ITALIC}, t2c={"yellow": YELLOW})
+                        note = MarkupText("H<sub>2</sub>O, x<sup>2</sup> and <u>more</u>", font_size=36)
+                        self.play(Write(title))
+                        self.play(FadeIn(note.next_to(title, DOWN)))
+                        self.wait(1)
+                """),
             HelpSnippet(name: "Fade between two formulas", code: """
                 from manim import *
 
@@ -670,7 +679,7 @@ enum HelpContent {
                 import numpy as np, matplotlib.pyplot as plt
                 x = np.linspace(0, 2 * np.pi, 200)
                 plt.plot(x, np.sin(x))
-                plt.savefig("sin.png")  # current folder; /tmp is not writable on iOS
+                plt.show()  # opens in the preview, and stays in History
                 """),
             HelpSnippet(name: "HTTPS request", code: """
                 import requests
@@ -689,8 +698,10 @@ enum HelpContent {
              body: "Close it once and reopen. The first launch after an update warms up Python and imports manim, NumPy, SciPy and matplotlib (about 10 s); later launches are much faster."),
         HelpTopic(title: "`pip install …` doesn't work.",
              body: "Right — pip can't install. iOS apps have no writable site-packages, and most wheels need a compiler iOS doesn't allow. `pip list` and `pip show` work offline on what's bundled, `pip install` says which packages are already built in, and the Packages tab lists everything."),
+        HelpTopic(title: "Which fonts can `Text` use?",
+             body: "Without `font=` it is Computer Modern, the font of LaTeX. Others go by name: the app's own, such as `Noto Sans` or `DejaVu Sans Mono`, and those of iOS, such as `Avenir Next` or `Georgia`. `print(Text.font_list())` lists them all.\n`Text('Bold', weight=BOLD)`, `Text('Italic', slant=ITALIC)`"),
         HelpTopic(title: "Can I use my own fonts?",
-             body: "Yes. Add the `.ttf` or `.otf` in Assets, register it, then use its *family name* — `font=` takes a name, not a file path:\n`with register_font('path/to/MyFont.ttf'):`\n`    title = Text('Hello', font='My Font')`"),
+             body: "Yes. Import the `.ttf` or `.otf` in Assets, register it, then use its *family name* — `font=` takes a name, not a file:\n`with register_font('MyFont.ttf'):`\n`    title = Text('Hello', font='My Font')`"),
         HelpTopic(title: "Why is there no 16K option?",
              body: "16K couldn't complete a render on device, so it was removed; 14K is the top preset. If you had 16K selected, it is now 14K."),
         HelpTopic(title: "Can ManimStudio run AI models?",

@@ -7,6 +7,8 @@ import UIKit
 import SwiftTerm
 
 struct TerminalPane: View {
+    /// The app's memory use in the title bar.
+    var showsMemory = false
     // Toggles to "Copied" briefly after a successful copy so the user
     // gets visual confirmation. Reset on a timer.
     @State private var justCopied: Bool = false
@@ -21,17 +23,12 @@ struct TerminalPane: View {
                 Text("manim output")
                     .font(.system(size: 10)).foregroundStyle(Theme.textSecondary)
                 Spacer()
+                if showsMemory { CompactRAMGraph() }
                 // Copy — grab the terminal's current selection (or all
                 // visible text if nothing is selected) onto the system
                 // clipboard, so the user can paste output elsewhere.
                 //
-                // The big visible viewport scrape can take ~30 ms on a
-                // 200-row terminal — not huge, but enough to feel laggy
-                // if the user mashes the button. Do the read + join on
-                // a background queue, then hop back to main to update
-                // the pasteboard and the "Copied" indicator. The button
-                // also briefly swaps icon + label so the user sees
-                // confirmation, then resets after ~1.4 s.
+                // The button briefly says so, then goes back after ~1.4 s.
                 Button {
                     copyTerminal()
                 } label: {
@@ -50,17 +47,23 @@ struct TerminalPane: View {
                                 .transition(.opacity.combined(with: .scale))
                         }
                     }
+                    .padding(.horizontal, justCopied ? 6 : 0)
+                    .frame(minWidth: 24, minHeight: 24)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Theme.bgTertiary))
                 }
                 .buttonStyle(.plain)
                 .help(justCopied ? "Copied to clipboard" : "Copy")
+                .accessibilityLabel(justCopied ? "Copied" : "Copy")
                 .animation(.easeInOut(duration: 0.18), value: justCopied)
-                // Del — clear the terminal screen + scrollback (ESC[2J + ESC[H + ESC[3J).
-                Button {
-                    PTYBridge.shared.terminalView?.feed(text: "\u{1b}[2J\u{1b}[3J\u{1b}[H")
-                } label: {
+                Button(action: clearTerminal) {
                     Image(systemName: "trash")
                         .font(.system(size: 11)).foregroundStyle(Theme.textSecondary)
-                }.buttonStyle(.plain).help("Del")
+                        .frame(width: 24, height: 24)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.bgTertiary))
+                }
+                .buttonStyle(.plain)
+                .help("Clear")
+                .accessibilityLabel("Clear")
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(Theme.bgSecondary)
@@ -69,6 +72,16 @@ struct TerminalPane: View {
             SwiftTermContainer()
                 .background(Color.black)
         }
+    }
+
+    /// Drops what has scrolled away, then clears the screen as ⌃L does: the
+    /// line the cursor is on stays, or the prompt would be gone with the rest.
+    private func clearTerminal() {
+        let bridge = PTYBridge.shared
+        guard let terminal = bridge.terminalView else { return }
+        bridge.showStatus(nil)
+        terminal.feed(text: "\u{1b}[3J")
+        bridge.send(source: terminal, data: [0x0C])
     }
 
     /// Grab terminal text on a background queue, write to the

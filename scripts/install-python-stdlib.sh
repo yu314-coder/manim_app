@@ -278,9 +278,8 @@ else
   # dir, NOT a pure-Python package dir, so the loop above (which copies
   # directories) misses it. Copy the loose .so + the runtime dir and
   # re-sign the .so (SwiftPM/rsync strips signatures; iOS rejects
-  # unsigned Mach-O). The app's GPU toggle swaps this in as a pycairo
-  # drop-in (sys.modules["cairo"] = cairo_metal) when GPU acceleration
-  # is on. If it isn't present the wrapper falls back to software cairo.
+  # unsigned Mach-O). manimstudio_gpu.py draws large frames with it when
+  # GPU acceleration is on, and with pycairo if it isn't there.
   CM_SO=$(ls "$PIL_SP"/cairo_metal*.so 2>/dev/null | head -1)
   if [ -n "$CM_SO" ]; then
     cp -f "$CM_SO" "$APP_SP/$(basename "$CM_SO")"
@@ -478,8 +477,12 @@ fi
 # ManimStudio's own Python modules: manimstudio_shell.py adjusts that
 # shell (hidden / replaced / patched commands) right before the REPL
 # starts; manimstudio_encoder.py keeps a render going when iOS takes the
-# hardware video encoder away. Both are imported from python-metadata/.
-for MS_MOD in manimstudio_shell manimstudio_encoder; do
+# hardware video encoder away; manimstudio_gpu.py draws large frames with
+# Metal; manimstudio_text.py draws the letters of Text; manimstudio_output.py
+# makes the finished files; manimstudio_charts.py
+# shows what plt.show() and fig.show() show. All are imported from
+# python-metadata/.
+for MS_MOD in manimstudio_shell manimstudio_encoder manimstudio_gpu manimstudio_text manimstudio_output manimstudio_charts; do
   MS_SRC="${SRCROOT}/PythonSupport/${MS_MOD}.py"
   if [ -f "$MS_SRC" ]; then
     cp -f "$MS_SRC" "$META_DST/${MS_MOD}.py"

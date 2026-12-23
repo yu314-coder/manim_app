@@ -1,5 +1,6 @@
 // LogViewerView.swift — in-app text viewer for the crash/render log.
-// Shown from Settings → Diagnostics → "View log". Auto-tails when the
+// Shown from Settings → Diagnostics → "View log" and by Show Log in the
+// Help menu and the command palette. Auto-tails when the
 // log changes while the view is open so the user sees live render
 // output without leaving the screen.
 import SwiftUI
@@ -9,6 +10,8 @@ struct LogViewerView: View {
 
     @State private var contents: String = ""
     @State private var lineCount: Int = 0
+    /// Only the end of the log is shown.
+    @State private var shortened = false
     @State private var sizeBytes: Int64 = 0
     @State private var autoScroll = true
     @State private var query = ""
@@ -22,7 +25,7 @@ struct LogViewerView: View {
                     Text(url.lastPathComponent)
                         .font(.system(size: 12, design: .monospaced))
                         .lineLimit(1).truncationMode(.middle)
-                    Text("\(lineCount) lines · \(formattedSize)")
+                    Text("\(shortened ? "last " : "")\(lineCount) lines · \(formattedSize)")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
@@ -35,6 +38,7 @@ struct LogViewerView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
+                .accessibilityLabel("Reload")
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Theme.bgSecondary)
@@ -43,7 +47,7 @@ struct LogViewerView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(filtered)
+                    Text(contents.isEmpty ? "The log is empty." : filtered)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(Theme.textPrimary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -103,9 +107,10 @@ struct LogViewerView: View {
     private func reload() {
         // Cap to last ~256 KB so a 5 MB log doesn't freeze the
         // SwiftUI Text. Tail is what matters for live diagnosis.
-        let s = (try? readTail(of: url, bytes: 256 * 1024)) ?? ""
-        contents = s
-        lineCount = s.reduce(into: 0) { acc, c in if c == "\n" { acc += 1 } }
+        let tail = (try? readTail(of: url, bytes: 256 * 1024)) ?? (text: "", cut: false)
+        contents = tail.text
+        shortened = tail.cut
+        lineCount = tail.text.isEmpty ? 0 : tail.text.split(separator: "\n", omittingEmptySubsequences: false).count
         sizeBytes = Int64(((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0))
         lastSeenMTime = lastModified
     }
@@ -117,19 +122,28 @@ struct LogViewerView: View {
 
     /// Read the last `bytes` of `url`. Avoids loading multi-MB logs
     /// into memory at once; we want the tail only.
-    private func readTail(of url: URL, bytes: Int) throws -> String {
+    private func readTail(of url: URL, bytes: Int) throws -> (text: String, cut: Bool) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let total = (try? handle.seekToEnd()) ?? 0
         let want = UInt64(bytes)
         let start = total > want ? total - want : 0
         try handle.seek(toOffset: start)
-        let data = (try handle.readToEnd()) ?? Data()
-        let s = String(data: data, encoding: .utf8) ?? ""
-        // If we sliced mid-line, drop the first partial line.
-        if start > 0, let nl = s.firstIndex(of: "\n") {
-            return String(s[s.index(after: nl)...])
-        }
-        return s
+        var data = (try handle.readToEnd()) ?? Data()
+        // Cut mid-line, and maybe in the middle of a character: drop that line.
+        if start > 0, let end = data.firstIndex(of: 0x0A) { data = data[data.index(after: end)...] }
+        return (Self.readable(String(decoding: data, as: UTF8.self)), start > 0)
+    }
+
+    /// The log is what went to the terminal. Here without its colour codes,
+    /// and with a progress bar's line as it was in the end.
+    private static func readable(_ log: String) -> String {
+        log.replacingOccurrences(of: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]|\u{1B}\\][^\u{07}\u{1B}]*(\u{07}|\u{1B}\\\\)",
+                                 with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { line in line.split(separator: "\r").last { !$0.allSatisfy(\.isWhitespace) } ?? "" }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .newlines)
     }
 }

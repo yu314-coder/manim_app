@@ -55,6 +55,10 @@ final class BackgroundTaskGuard {
         UserDefaults.standard.object(forKey: "manim_keep_awake") as? Bool ?? true
     }
 
+    /// Whether the system suspends the app in the background. A Mac doesn't,
+    /// and has no continued-processing tasks to ask for.
+    private let isSuspended = !ProcessInfo.processInfo.isiOSAppOnMac
+
     /// Call when a render starts, from the user's action while the app is in
     /// the foreground. `title` names it in the system's progress UI.
     /// Idempotent — nested begins are coalesced into the existing one.
@@ -103,7 +107,7 @@ final class BackgroundTaskGuard {
     /// The ~30 s of background time every app gets. Taken again when the
     /// user comes back, since iOS ends it each time they leave.
     private func takeGraceWindow() {
-        guard token == .invalid, let render else { return }
+        guard isSuspended, token == .invalid, let render else { return }
         token = UIApplication.shared.beginBackgroundTask(withName: render.label) { [weak self] in
             // Expiration handler: iOS is about to suspend us. End the token
             // gracefully — leaving it open would mark the app as misbehaving
@@ -128,7 +132,7 @@ final class BackgroundTaskGuard {
 
     @available(iOS 26.0, *)
     private func submitContinuedTask() {
-        guard let render else { return }
+        guard isSuspended, let render else { return }
         let task = RenderContinuedTask(title: render.title) { [weak self] in
             // iOS ended the task. With the app on screen the render simply
             // goes on, so re-arm now; otherwise when the user comes back.

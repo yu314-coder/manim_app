@@ -462,6 +462,7 @@ final class TerminalPaneViewController: UIViewController {
 
     @objc private func didTapClear() {
         // CSI 2J (erase display) + CSI H (home cursor)
+        PTYBridge.shared.showStatus(nil)
         PTYBridge.shared.terminalView?.feed(text: "\u{1b}[2J\u{1b}[H")
     }
 
@@ -496,18 +497,28 @@ final class TerminalPaneViewController: UIViewController {
         // Clear the screen, then actually tear down + restart the PTY
         // read loop (recovers a wedged stdin/stdout pipe), and finally
         // send a newline so the Python shell re-prompts.
+        PTYBridge.shared.showStatus(nil)
         PTYBridge.shared.terminalView?.feed(text: "\u{1b}[2J\u{1b}[H")
         PTYBridge.shared.reset()
         PTYBridge.shared.send(data: [0x0a])
     }
 
     private func applyFontSize() {
-        let d = UserDefaults.standard
-        let sz = d.object(forKey: "manim_terminal_font") as? Double ?? 13
-        fontSize   = CGFloat(max(9, min(22, sz)))
-        fontFamily = d.string(forKey: "manim_terminal_font_family") ?? "Menlo"
-        terminal.font = Self.resolveFont(size: fontSize, family: fontFamily)
+        (fontSize, fontFamily) = Self.fontChoice
+        terminal.font = Self.preferredFont
         syncSizeToPTY()
+    }
+
+    /// The terminal's size and font family from Settings.
+    private static var fontChoice: (CGFloat, String) {
+        let d = UserDefaults.standard
+        let size = d.object(forKey: "manim_terminal_font") as? Double ?? 13
+        return (CGFloat(max(9, min(22, size))), d.string(forKey: "manim_terminal_font_family") ?? "Menlo")
+    }
+
+    static var preferredFont: UIFont {
+        let (size, family) = fontChoice
+        return resolveFont(size: size, family: family)
     }
 
     /// Resolve a font-family label from Settings ("Menlo" / "SF Mono" /
@@ -529,10 +540,7 @@ final class TerminalPaneViewController: UIViewController {
     /// only when the terminal's own prefs actually changed (avoids spamming
     /// the PTY with size syncs during a render).
     @objc private func fontPrefsChanged() {
-        let d = UserDefaults.standard
-        let sz  = CGFloat(max(9, min(22, d.object(forKey: "manim_terminal_font") as? Double ?? 13)))
-        let fam = d.string(forKey: "manim_terminal_font_family") ?? "Menlo"
-        guard sz != fontSize || fam != fontFamily else { return }
+        guard Self.fontChoice != (fontSize, fontFamily) else { return }
         DispatchQueue.main.async { [weak self] in self?.applyFontSize() }
     }
 
