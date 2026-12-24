@@ -113,7 +113,7 @@ struct HeaderView: View {
 
     // MARK: compact (iPhone)
 
-    private var compactBody: some View {
+    private var compactBody: AnyView {
         HStack(spacing: 8) {
             // App icon as a more menu — taps open settings/help/etc.
             appMenu
@@ -184,6 +184,7 @@ struct HeaderView: View {
             Theme.bgSecondary
                 .overlay(Rectangle().fill(Theme.borderSubtle).frame(height: 1), alignment: .bottom)
         )
+        .sealed()
     }
 
     // MARK: regular (iPad)
@@ -202,7 +203,7 @@ struct HeaderView: View {
         case menu
     }
 
-    private var regularBody: some View {
+    private var regularBody: AnyView {
         // Measured as a whole. In parts, the smallest of each together were
         // still wider than an iPad mini, and Settings and Help off the screen.
         ViewThatFits(in: .horizontal) {
@@ -222,9 +223,10 @@ struct HeaderView: View {
             Theme.bgSecondary
                 .overlay(Rectangle().fill(Theme.borderSubtle).frame(height: 1), alignment: .bottom)
         )
+        .sealed()
     }
 
-    private func regularRow(_ room: Room) -> some View {
+    private func regularRow(_ room: Room) -> AnyView {
         // An iPad held upright (820 points) has room for the icons only when
         // they stand closer together.
         let close = room == .icons || room == .menu
@@ -282,9 +284,10 @@ struct HeaderView: View {
                 }
             }
         }
+        .sealed()
     }
 
-    private func centerControls(_ room: Room) -> some View {
+    private func centerControls(_ room: Room) -> AnyView {
         let iconsOnly = room == .icons || room == .menu
         return HStack(spacing: 6) {
             if room != .menu {
@@ -355,10 +358,11 @@ struct HeaderView: View {
                 headerBtn("paintpalette", "Colors") { showColors.toggle() }
             }
         }
+        .sealed()
     }
 
     /// The app's icon with everything behind it that has no button of its own.
-    private var appMenu: some View {
+    private var appMenu: AnyView {
         Menu {
             Button { onNew() }  label: { Label("New File",  systemImage: "doc.badge.plus") }
             Button { onOpen() } label: { Label("Open…",     systemImage: "folder") }
@@ -383,11 +387,12 @@ struct HeaderView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Theme.bgTertiary))
         }
         .accessibilityLabel("Menu")
+        .sealed()
     }
 
     /// What the LaTeX engine is doing. It takes most of a gigabyte, so it
     /// is only there once the code uses it.
-    private func latexBadge(label: Bool) -> some View {
+    private func latexBadge(label: Bool) -> AnyView {
         let (color, says): (Color, String) = switch latex.state {
         case .unloaded: (Theme.textDim, "LaTeX loads by itself when your code uses it")
         case .loading:  (Theme.amber, "LaTeX is loading")
@@ -409,10 +414,11 @@ struct HeaderView: View {
         .help(says)
         .accessibilityElement()
         .accessibilityLabel(says)
+        .sealed()
     }
 
     /// Green dot, and "Autosaved" unless there's no room for it.
-    private func autosaveBadge(label: Bool) -> some View {
+    private func autosaveBadge(label: Bool) -> AnyView {
         HStack(spacing: 4) {
             Circle().fill(Theme.success).frame(width: 6, height: 6)
             if label {
@@ -423,6 +429,7 @@ struct HeaderView: View {
         .padding(.horizontal, label ? 8 : 6).padding(.vertical, label ? 3 : 6)
         .background(Capsule().fill(Theme.bgTertiary))
         .help("Your code is saved as you type")
+        .sealed()
     }
 
     // MARK: scene picker
@@ -431,7 +438,7 @@ struct HeaderView: View {
     /// so much, or what there is.
     private enum PickerWidth: Equatable { case full, upTo(CGFloat), fits }
 
-    private func scenePicker(_ width: PickerWidth) -> some View {
+    private func scenePicker(_ width: PickerWidth) -> AnyView {
         let most: CGFloat? = if case .upTo(let points) = width { points } else { nil }
         return Menu {
             Button {
@@ -473,6 +480,7 @@ struct HeaderView: View {
         }
         .help("Choose which Scene class to render")
         .disabled(detectedScenes.isEmpty)
+        .sealed()
     }
 
     private var label: String {
@@ -484,8 +492,7 @@ struct HeaderView: View {
 
     // MARK: button styles
 
-    @ViewBuilder
-    private func headerBtn(_ icon: String, _ tooltip: String, action: @escaping () -> Void = {}) -> some View {
+    private func headerBtn(_ icon: String, _ tooltip: String, action: @escaping () -> Void = {}) -> AnyView {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 13, weight: .medium))
@@ -498,10 +505,10 @@ struct HeaderView: View {
         .hoverEffect(.highlight)   // trackpad pointer feedback on iPad
         .help(tooltip)
         .accessibilityLabel(tooltip)
+        .sealed()
     }
 
-    @ViewBuilder
-    private func primaryBtn(label: String, icon: String, shortcut: String, action: @escaping () -> Void) -> some View {
+    private func primaryBtn(label: String, icon: String, shortcut: String, action: @escaping () -> Void) -> AnyView {
         // Shortcut badge dropped — the menu bar shows the shortcuts.
         // Inline badge + label was forcing truncation on iPad headers.
         Button(action: action) {
@@ -519,11 +526,11 @@ struct HeaderView: View {
         }
         .buttonStyle(.plain)
         .help("\(label) (\(shortcut))")
+        .sealed()
     }
 
-    @ViewBuilder
     private func secondaryBtn(label: String, icon: String, shortcut: String, compact: Bool = false,
-                              action: @escaping () -> Void) -> some View {
+                              action: @escaping () -> Void) -> AnyView {
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: icon).font(.system(size: 12))
@@ -542,10 +549,11 @@ struct HeaderView: View {
         .buttonStyle(.plain)
         .help("\(label) (\(shortcut))")
         .accessibilityLabel(label)
+        .sealed()
     }
 
     /// As large as the button it takes the place of.
-    private func stopBtn(compact: Bool) -> some View {
+    private func stopBtn(compact: Bool) -> AnyView {
         Button(action: onStop) {
             HStack(spacing: 5) {
                 Image(systemName: isStopping ? "hourglass" : "stop.fill").font(.system(size: 11))
@@ -565,7 +573,17 @@ struct HeaderView: View {
         .disabled(isStopping)
         .help(isStopping ? "Stopping…" : "Stop (⌘.)")
         .accessibilityLabel(isStopping ? "Stopping" : "Stop")
+        .sealed()
     }
+}
+
+extension View {
+    /// Hides the view's type from the views around it. SwiftUI's types nest,
+    /// one level for every modifier and container, and Swift works a whole
+    /// type out at once on the main thread's stack, which has 1 MB on an iPad
+    /// (8 MB for a Mac app). The header alone filled that: 1.8 (1) crashed at
+    /// launch on iPadOS 27.4. So large views are put together from sealed parts.
+    func sealed() -> AnyView { AnyView(self) }
 }
 
 private extension View {
