@@ -4,17 +4,17 @@ import UniformTypeIdentifiers
 import QuickLook
 
 struct ContentView: View {
-    // Cold launch lands on the Gallery (animation templates) so the
+    // The first launch lands on the Gallery (animation templates) so the
     // app reads as a Manim animation studio, not an editor + terminal.
-    // The Workspace tab is one tap away from there.
-    @State private var selectedTab: AppTab = .gallery
+    // Later ones carry on where the user was (LastSession).
+    @State private var selectedTab: AppTab = LastSession.tab
     @AppStorage("manim_source") private var sourceCode = SceneFile.firstLaunchCode
     @State private var isRendering = false
     /// True from the moment Stop is tapped until the render actually ends.
     /// Python stops at its next line, which in the middle of an 8K frame can
     /// be a while off, so the button says that it was heard.
     @State private var isStopping = false
-    @State private var renderedVideoURL: URL? = nil
+    @State private var renderedVideoURL: URL? = LastSession.output
     /// Shows each scene's video as soon as it is finished, while the ones
     /// after it still render.
     @State private var renderOutputPoller: Timer? = nil
@@ -23,7 +23,7 @@ struct ContentView: View {
     /// 4K and up a single frame can take most of a minute, and without it the
     /// render looks hung.
     @State private var renderHeartbeat: Timer? = nil
-    @State private var selectedScene: String = ""
+    @State private var selectedScene: String = LastSession.scene
     /// New, Open, Save or a Gallery card, for SceneFileActions to carry out.
     @State private var fileRequest: SceneFileRequest? = nil
     @State private var confirmDeleteRenders = false
@@ -246,6 +246,7 @@ struct ContentView: View {
         }
         .modifier(SceneFileActions(request: $fileRequest, code: $sourceCode,
                                    selectedScene: $selectedScene, selectedTab: $selectedTab))
+        .modifier(KeepsSession(tab: selectedTab, scene: selectedScene, output: renderedVideoURL))
         .sheet(item: Binding(
             get: { renderCompleteURL.map { RenderedItem(url: $0) } },
             set: { renderCompleteURL = $0?.url }

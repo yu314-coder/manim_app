@@ -84,6 +84,34 @@ final class SceneFile: ObservableObject {
             .replacingOccurrences(of: "\r", with: "\n")
     }
 
+    /// Keeps a file another app sent ("Open in ManimStudio") in Workspace,
+    /// the terminal's folder, so it is still there when other code takes its
+    /// place in the editor. One already in the app's folder stays where it is.
+    static func keep(_ url: URL) throws -> URL {
+        let files = FileManager.default
+        let documents = URL.documentsDirectory.resolvingSymlinksInPath().path + "/"
+        let path = url.resolvingSymlinksInPath().path
+        // iOS leaves its copy in Inbox, which is ours to clear.
+        let inInbox = path.hasPrefix(documents + "Inbox/")
+        if path.hasPrefix(documents), !inInbox { return url }
+
+        let data = try Data(contentsOf: url)
+        let folder = URL.documentsDirectory.appending(path: "Workspace", directoryHint: .isDirectory)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = url.deletingPathExtension().lastPathComponent
+        let type = url.pathExtension.isEmpty ? "py" : url.pathExtension
+        var kept = folder.appending(path: "\(name).\(type)")
+        var number = 2
+        // Never over another file; the same one again needs no second copy.
+        while files.fileExists(atPath: kept.path), (try? Data(contentsOf: kept)) != data {
+            kept = folder.appending(path: "\(name) \(number).\(type)")
+            number += 1
+        }
+        if !files.fileExists(atPath: kept.path) { try data.write(to: kept, options: .atomic) }
+        if inInbox { try? files.removeItem(at: url) }
+        return kept
+    }
+
     /// What the editor shows the first time the app is opened.
     static let firstLaunchCode = """
     from manim import *
@@ -147,6 +175,10 @@ struct SceneFileActions: ViewModifier {
                 request = nil
                 carryOut(asked)
             }
+            // A .py file from another app's share sheet, or from Files.
+            .onOpenURL { url in
+                if url.isFileURL { open(url, keepingCopy: true) }
+            }
             .background(
                 DocumentPicker(isPresented: $showOpener,
                                contentTypes: [.pythonScript, .plainText, .sourceCode, .text],
@@ -200,11 +232,13 @@ struct SceneFileActions: ViewModifier {
         }
     }
 
-    private func open(_ url: URL) {
+    private func open(_ url: URL, keepingCopy: Bool = false) {
         let scope = url.startAccessingSecurityScopedResource()
         defer { if scope { url.stopAccessingSecurityScopedResource() } }
         do {
-            replace(with: NewCode(text: try SceneFile.text(of: url), file: url.lastPathComponent))
+            let text = try SceneFile.text(of: url)
+            let file = keepingCopy ? try SceneFile.keep(url) : url
+            replace(with: NewCode(text: text, file: file.lastPathComponent))
         } catch {
             problem = Problem(title: "\(url.lastPathComponent) couldn't be opened",
                               detail: error.localizedDescription)

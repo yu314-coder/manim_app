@@ -493,6 +493,10 @@ enum HelpContent {
                     body: "With the GPU button on, frames of 4K and larger are drawn on the GPU."),
         HelpNewItem(icon: "exclamationmark.bubble", title: "Clearer errors",
                     body: "An error names the line of your script and marks it in the editor."),
+        HelpNewItem(icon: "square.and.arrow.down", title: "Python files from other apps",
+                    body: "Share a `.py` file in another app and choose ManimStudio. It opens in the editor, and a copy stays in Workspace."),
+        HelpNewItem(icon: "arrow.uturn.backward", title: "Back where you were",
+                    body: "ManimStudio reopens on the tab, scene and video you left, also when iOS closed it in the background."),
     ]
 
     /// The release before, shown under the new notes for anyone who

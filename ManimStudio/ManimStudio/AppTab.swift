@@ -1,5 +1,5 @@
 // AppTab.swift — top-level tab pills.
-// Gallery is first (and the default landing tab) so the app reads as
+// Gallery is first (and where the first launch lands) so the app reads as
 // "mathematical animation studio" on cold launch, not "code editor".
 import SwiftUI
 
