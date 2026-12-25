@@ -245,6 +245,7 @@ private struct FullscreenView: View {
                         player.play()
                     }
                     .onDisappear { player.pause() }
+                    .modifier(PlaysOn(player: player) { LastSession.keep(time: $0, playing: $1, of: url) })
                     .ignoresSafeArea(edges: [.horizontal, .bottom])
             } else {
                 PreviewWebView(file: url, player: PreviewPlayer())
@@ -252,6 +253,28 @@ private struct FullscreenView: View {
             }
         }
         .background(Color.black.ignoresSafeArea())
+    }
+}
+
+/// iOS stops the player when the app leaves the screen. This starts it again
+/// when the app is back, if it was playing.
+struct PlaysOn: ViewModifier {
+    let player: AVPlayer
+    /// Told the time, and whether it was playing, when the app is left.
+    var leaving: (Double, Bool) -> Void = { _, _ in }
+    @State private var wasPlaying = false
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                wasPlaying = player.rate != 0
+                let time = player.currentTime().seconds
+                if time.isFinite { leaving(time, wasPlaying) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                if wasPlaying { player.play() }
+                wasPlaying = false
+            }
     }
 }
 
@@ -290,8 +313,69 @@ private struct PreviewWebView: UIViewRepresentable {
     let file: URL
     let player: PreviewPlayer
 
+    func makeCoordinator() -> Coordinator { Coordinator(file: file) }
+
+    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "player")
+    }
+
+    /// Remembers where the video is, and loads the page again when iOS has
+    /// ended its process, which left a blank preview.
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+        private let file: URL
+        weak var web: WKWebView?
+        var reload: () -> Void = {}
+        private var loaded = Date()
+        private var reloadOnReturn = false
+
+        init(file: URL) {
+            self.file = file
+            super.init()
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(leaving),
+                               name: UIApplication.willResignActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(back),
+                               name: UIApplication.didBecomeActiveNotification, object: nil)
+        }
+
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard let body = message.body as? [String: Any], let time = body["time"] as? Double,
+                  let playing = body["playing"] as? Bool else { return }
+            LastSession.keep(time: time, playing: playing, of: file)
+        }
+
+        @objc private func leaving() {
+            web?.evaluateJavaScript("window.msLeaving && msLeaving(); 0", completionHandler: nil)
+        }
+
+        @objc private func back() {
+            if reloadOnReturn {
+                reloadOnReturn = false
+                loadAgain()
+            } else {
+                web?.evaluateJavaScript("window.msBack && msBack(); 0", completionHandler: nil)
+            }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            let away = UIApplication.shared.applicationState != .active
+            // One that ends as soon as it is loaded would do so for ever.
+            let again = away || Date().timeIntervalSince(loaded) > 10
+            CrashLogger.shared.log("preview: web content process ended — "
+                                   + (away ? "reloading when the app is back" : again ? "reloading" : "left as it is"),
+                                   tag: "preview")
+            if away { reloadOnReturn = true } else if again { loadAgain() }
+        }
+
+        private func loadAgain() {
+            loaded = Date()
+            reload()
+        }
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.userContentController.add(context.coordinator, name: "player")
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
@@ -300,6 +384,9 @@ private struct PreviewWebView: UIViewRepresentable {
         web.isOpaque = false
         web.scrollView.backgroundColor = .black
         player.webView = web
+        web.navigationDelegate = context.coordinator
+        context.coordinator.web = web
+        context.coordinator.reload = { [weak web] in if let web { load(into: web) } }
         load(into: web)
         return web
     }
@@ -324,7 +411,8 @@ private struct PreviewWebView: UIViewRepresentable {
         let path = String(shown.path.dropFirst(folder.path.count + 1))
             .addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: "/._-"))) ?? ""
         do {
-            try Self.page(showing: path, isPicture: RenderOutputs.kind(of: shown) == .image)
+            try Self.page(showing: path, isPicture: RenderOutputs.kind(of: shown) == .image,
+                          from: LastSession.playback(of: file))
                 .write(to: page, atomically: true, encoding: .utf8)
             web.loadFileURL(page, allowingReadAccessTo: folder)
         } catch {
@@ -333,11 +421,13 @@ private struct PreviewWebView: UIViewRepresentable {
     }
 
     /// Fills the view with the picture or video. A video starts by itself,
-    /// without sound (iOS wouldn't start it otherwise), and goes round.
-    private static func page(showing path: String, isPicture: Bool) -> String {
+    /// without sound (iOS wouldn't start it otherwise), and goes round. One
+    /// seen before carries on from where it was, or stays paused there.
+    private static func page(showing path: String, isPicture: Bool, from last: LastSession.Playback?) -> String {
+        let plays = last?.playing ?? true
         let element = isPicture
             ? "<img id=\"shown\" src=\"\(path)\">"
-            : "<video id=\"v\" src=\"\(path)\" playsinline preload=\"auto\" autoplay muted controls loop></video>"
+            : "<video id=\"v\" src=\"\(path)\" playsinline preload=\"auto\"\(plays ? " autoplay" : "") muted controls loop></video>"
         let problem = isPicture
             ? "The picture couldn’t be loaded."
             : "This video can’t be played on this device, most likely because of its size. "
@@ -360,6 +450,27 @@ private struct PreviewWebView: UIViewRepresentable {
           p.textContent = '\(problem)';
           document.body.replaceChildren(p);
         });
+        const v = document.getElementById('v');
+        if (v) {
+          // iOS pauses the video itself when the app is left. That isn't the
+          // user's doing, so it isn't told, and the video goes on afterwards.
+          let away = false, played = false, ready = false;
+          const tell = () => {
+            if (ready && !away) webkit.messageHandlers.player.postMessage({ time: v.currentTime, playing: !v.paused });
+          };
+          v.addEventListener('loadedmetadata', () => {
+            const start = \(last?.time ?? 0);
+            if (start > 0 && start < v.duration) v.currentTime = start;
+            ready = true;
+          }, { once: true });
+          for (const e of ['timeupdate', 'seeked', 'play', 'pause']) v.addEventListener(e, tell);
+          window.msLeaving = () => { if (!away) { tell(); played = !v.paused; away = true; } };
+          window.msBack = () => {
+            if (!away) return;
+            away = false;
+            if (played && v.paused) v.play().catch(() => {});
+          };
+        }
         </script>
         </body></html>
         """

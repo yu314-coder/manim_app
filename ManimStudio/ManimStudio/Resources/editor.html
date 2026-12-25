@@ -547,6 +547,21 @@
 
             // Swift-callable API
             let hadCode = false;
+            // Where the user is in the code, for the next launch.
+            let placeTimer = 0;
+            const tellPlace = () => {
+                clearTimeout(placeTimer);
+                placeTimer = setTimeout(() => {
+                    const at = editor.getPosition();
+                    if (!hadCode || !at) return;
+                    window.webkit.messageHandlers.editor.postMessage({
+                        kind: 'place', line: at.lineNumber, column: at.column,
+                        top: editor.getScrollTop(), length: editor.getModel().getValueLength(),
+                    });
+                }, 250);
+            };
+            editor.onDidChangeCursorPosition(tellPlace);
+            editor.onDidScrollChange(tellPlace);
             window.__editor = {
                 /**
                  * Puts other code in the editor. After the first time it is
@@ -560,8 +575,17 @@
                     if (!hadCode) {
                         hadCode = true;
                         model.setValue(code);
+                        // Back where the user was (LastSession), if this is
+                        // the code they were in.
+                        const last = window.__place;
+                        if (last && last.length === model.getValueLength()) {
+                            editor.setPosition(model.validatePosition({ lineNumber: last.line, column: last.column }));
+                            editor.setScrollTop(last.top);
+                        }
                         return;
                     }
+                    // Handed over twice while starting: nothing to do.
+                    if (model.getValue() === code) return;
                     const place = editor.getPosition();
                     const scroll = editor.getScrollTop();
                     editor.pushUndoStop();

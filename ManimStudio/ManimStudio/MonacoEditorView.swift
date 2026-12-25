@@ -650,6 +650,12 @@ extension MonacoEditorView: WKScriptMessageHandler {
             isReady = true
             CrashLogger.shared.log(String(format: "editor: Monaco ready in %.0f ms",
                                           Date().timeIntervalSince(self.loadStarted) * 1000), tag: "editor")
+            // Before the code: the place is in lines of this size.
+            if fontSize != 13 { applyFontSize() }
+            if let place = LastSession.place {
+                webView.evaluateJavaScript("window.__place = { line: \(place.line), column: \(place.column), "
+                                           + "top: \(place.top), length: \(place.length) }; 0")
+            }
             onEditorReady?()
             // Apply any setCode queued before ready
             if let pending = pendingSetCode {
@@ -667,7 +673,6 @@ extension MonacoEditorView: WKScriptMessageHandler {
             // Push symbol index now that JS is ready
             pushSymbolIndex()
             applyTypingMode()
-            if fontSize != 13 { applyFontSize() }
             focusForLaptop()
 
         case "jserror":
@@ -683,6 +688,12 @@ extension MonacoEditorView: WKScriptMessageHandler {
             if let text = body["text"] as? String {
                 currentText = text
                 onTextChanged?(text)
+            }
+
+        case "place":
+            if let line = body["line"] as? Int, let column = body["column"] as? Int,
+               let top = body["top"] as? Double, let length = body["length"] as? Int {
+                LastSession.place = .init(line: line, column: column, top: top, length: length)
             }
 
         case "focus":

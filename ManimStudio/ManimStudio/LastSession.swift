@@ -5,6 +5,7 @@
 // show what they left: the same tab, scene and video, not the Gallery. (The
 // code is kept by itself, as "manim_source".)
 import SwiftUI
+import MetricKit
 
 @MainActor
 enum LastSession {
@@ -45,6 +46,51 @@ enum LastSession {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    // MARK: the video and the editor
+
+    /// Where a video was, and whether it was playing.
+    struct Playback { var file: String; var time: Double; var playing: Bool }
+    /// The cursor and the scroll position in code of `length` characters.
+    struct Place { var line: Int; var column: Int; var top: Double; var length: Int }
+
+    // They change all the time, so they are written when the app is left.
+    private static let videoKey = "manim_last_video"
+    private static let placeKey = "manim_last_place"
+
+    private static var video: Playback? = {
+        guard usable, let d = UserDefaults.standard.dictionary(forKey: videoKey),
+              let file = d["file"] as? String, let time = d["time"] as? Double,
+              let playing = d["playing"] as? Bool else { return nil }
+        return Playback(file: file, time: time, playing: playing)
+    }()
+
+    static var place: Place? = {
+        guard usable, let d = UserDefaults.standard.dictionary(forKey: placeKey),
+              let line = d["line"] as? Int, let column = d["column"] as? Int,
+              let top = d["top"] as? Double, let length = d["length"] as? Int else { return nil }
+        return Place(line: line, column: column, top: top, length: length)
+    }()
+
+    /// Nil for another video than the last one: that starts from the front.
+    static func playback(of file: URL) -> Playback? {
+        video.flatMap { $0.file == file.lastPathComponent ? $0 : nil }
+    }
+
+    static func keep(time: Double, playing: Bool, of file: URL) {
+        video = Playback(file: file.lastPathComponent, time: time, playing: playing)
+    }
+
+    static func save() {
+        let d = UserDefaults.standard
+        if let video {
+            d.set(["file": video.file, "time": video.time, "playing": video.playing], forKey: videoKey)
+        }
+        if let place {
+            d.set(["line": place.line, "column": place.column, "top": place.top, "length": place.length],
+                  forKey: placeKey)
+        }
+    }
+
     static func keep(tab: AppTab) { UserDefaults.standard.set(tab.rawValue, forKey: tabKey) }
     static func keep(scene: String) { UserDefaults.standard.set(scene, forKey: sceneKey) }
 
@@ -71,10 +117,45 @@ struct KeepsSession: ViewModifier {
             .onChange(of: output) { _, output in LastSession.keep(output: output) }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
                 LastSession.started()
+                LastSession.save()
+                CrashLogger.shared.log("left the screen, using \((RAMSampler.appFootprint() ?? 0) >> 20) MB", tag: "life")
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                CrashLogger.shared.log("back on the screen, still running", tag: "life")
             }
             .task {
+                ExitReasons.shared.start()
                 try? await Task.sleep(for: .seconds(5))
                 LastSession.started()
             }
+    }
+}
+
+/// Writes to the log why iOS closed the app in the background. iOS tells once
+/// a day, as counts.
+final class ExitReasons: NSObject, MXMetricManagerSubscriber {
+    static let shared = ExitReasons()
+
+    func start() { MXMetricManager.shared.add(self) }
+
+    nonisolated func didReceive(_ payloads: [MXMetricPayload]) {
+        for payload in payloads {
+            guard let exits = payload.applicationExitMetrics?.backgroundExitData else { continue }
+            let counts = [
+                ("normal", exits.cumulativeNormalAppExitCount),
+                ("memory needed elsewhere", exits.cumulativeMemoryPressureExitCount),
+                ("over its memory limit", exits.cumulativeMemoryResourceLimitExitCount),
+                ("over its CPU limit", exits.cumulativeCPUResourceLimitExitCount),
+                ("background task too long", exits.cumulativeBackgroundTaskAssertionTimeoutExitCount),
+                ("held a locked file", exits.cumulativeSuspendedWithLockedFileExitCount),
+                ("watchdog", exits.cumulativeAppWatchdogExitCount),
+                ("bad access", exits.cumulativeBadAccessExitCount),
+                ("illegal instruction", exits.cumulativeIllegalInstructionExitCount),
+                ("abnormal", exits.cumulativeAbnormalExitCount),
+            ].filter { $0.1 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
+            guard !counts.isEmpty else { continue }
+            let line = "closed in the background until \(payload.timeStampEnd): \(counts)"
+            Task { @MainActor in CrashLogger.shared.log(line, tag: "life") }
+        }
     }
 }

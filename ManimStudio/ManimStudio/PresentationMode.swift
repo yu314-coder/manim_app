@@ -209,6 +209,7 @@ struct PresentationCoverView: View {
         .onChange(of: external.isConnected) { _, connected in
             ExternalDisplayManager.shared.attachPlayer(connected ? model.player : nil)
         }
+        .modifier(PlaysOn(player: model.player))
         .onDisappear {
             ExternalDisplayManager.shared.attachPlayer(nil)
             model.teardown()

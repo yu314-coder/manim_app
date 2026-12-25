@@ -496,7 +496,7 @@ enum HelpContent {
         HelpNewItem(icon: "square.and.arrow.down", title: "Python files from other apps",
                     body: "Share a `.py` file in another app and choose ManimStudio. It opens in the editor, and a copy stays in Workspace."),
         HelpNewItem(icon: "arrow.uturn.backward", title: "Back where you were",
-                    body: "ManimStudio reopens on the tab, scene and video you left, also when iOS closed it in the background."),
+                    body: "Come back from another app and the video plays on from where it was, with the editor at the same line, also when iOS closed ManimStudio in the background."),
     ]
 
     /// The release before, shown under the new notes for anyone who
