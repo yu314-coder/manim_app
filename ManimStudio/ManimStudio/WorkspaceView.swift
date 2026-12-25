@@ -143,41 +143,37 @@ struct WorkspaceView: View {
             let topHeight = keyBarHeight > 0
                 ? max(120, avail - 4 - 96)
                 : max(180, geo.size.height * CGFloat(vSplit))
-            HStack(alignment: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        EditorPane(source: $sourceCode, renderError: $renderError)
-                            .frame(width: editorWidth)
-                        SplitHandle(moves: .horizontal, split: $hSplit, usual: 0.5,
-                                    range: 0.2...0.8, length: panesWidth)
-                            .zIndex(1)
-                        PreviewPane(videoURL: $renderedVideoURL)
-                    }
-                    .frame(height: topHeight)
-
-                    SplitHandle(moves: .vertical, split: $vSplit, usual: 0.7,
-                                range: 0.25...0.85, length: geo.size.height)
+            // Every width is given and none left to the stack: after the
+            // sidebar closed, SwiftUI went on proposing the width from before
+            // (iOS 27) and a strip as wide as the sidebar stayed empty.
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    EditorPane(source: $sourceCode, renderError: $renderError)
+                        .frame(width: editorWidth)
+                    SplitHandle(moves: .horizontal, split: $hSplit, usual: 0.5,
+                                range: 0.2...0.8, length: panesWidth)
                         .zIndex(1)
-
-                    TerminalPane(showsMemory: !sidebarOpen)
+                    PreviewPane(videoURL: $renderedVideoURL)
+                        .frame(width: max(0, panesWidth - editorWidth - 4))
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.bottom, keyBarHeight)
+                .frame(height: topHeight)
 
-                if sidebarOpen && !floatSidebar {
-                    ControlsSidebar(isOpen: sidebar)
-                        .frame(width: 280)
-                        .transition(.move(edge: .trailing))
-                }
+                SplitHandle(moves: .vertical, split: $vSplit, usual: 0.7,
+                            range: 0.25...0.85, length: geo.size.height)
+                    .zIndex(1)
+
+                TerminalPane(showsMemory: !sidebarOpen)
             }
+            .frame(width: panesWidth)
+            .padding(.bottom, keyBarHeight)
             .filling(geo)
             .overlay(alignment: .trailing) {
-                if sidebarOpen && floatSidebar {
+                if sidebarOpen {
                     ControlsSidebar(isOpen: sidebar)
                         .frame(width: 280)
-                        .shadow(color: .black.opacity(0.45), radius: 16, x: -4)
+                        .shadow(color: .black.opacity(floatSidebar ? 0.45 : 0), radius: 16, x: -4)
                         .transition(.move(edge: .trailing))
-                } else if !sidebarOpen {
+                } else {
                     Button {
                         withAnimation { sidebar.wrappedValue = true }
                     } label: {
